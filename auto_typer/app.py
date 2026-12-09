@@ -842,14 +842,18 @@ class AutoTyperApp:
         else:
             self.arm_switch.configure(text="Standby", text_color=WARNING)
 
-    def _toast(self, message: str) -> None:
+    def _toast(self, message: str, *, throttle: bool = False) -> None:
         """A short, non-blocking notice: over the window while it's visible, a
-        tray notification while it's hidden. Repeats replace each other."""
-        if self.app.state() == "withdrawn":
+        tray notification while it's hidden or minimized. Repeats replace each
+        other. *throttle* rate-limits tray notices (clipboard copies); safety
+        notices such as the kill switch always show."""
+        if self.app.state() not in ("normal", "zoomed"):
             now = time.monotonic()
-            if self.tray is not None and now - self._tray_toast_at >= _TRAY_TOAST_GAP_S:
+            if self.tray is None or (throttle and now - self._tray_toast_at < _TRAY_TOAST_GAP_S):
+                return
+            if throttle:
                 self._tray_toast_at = now
-                self.tray.notify(message, "Auto Typer")
+            self.tray.notify(message, "Auto Typer")
             return
         if self._toast_label is None:
             self._toast_label = ctk.CTkLabel(
@@ -902,7 +906,7 @@ class AutoTyperApp:
         current = self.text_input.get("1.0", "end")
         verdict = self.clipboard_filter.verdict(text, current=current)
         if verdict == "too_long":
-            self._toast("Copied text is over 256 KB, too long for Clipboard Mode")
+            self._toast("Copied text is over 256 KB, too long for Clipboard Mode", throttle=True)
         elif verdict == "load":
             if self.engine.running:
                 self._pending_clip = text  # never swap the text mid-session
@@ -913,7 +917,7 @@ class AutoTyperApp:
         self.text_input.delete("1.0", "end")
         self.text_input.insert("1.0", text)
         self._update_estimate()
-        self._toast("Copied text loaded into Auto Typer")
+        self._toast("Copied text loaded into Auto Typer", throttle=True)
 
     def _toggle_mode(self, value: str) -> None:
         self.settings.dark_mode = value == "Dark"
@@ -943,7 +947,10 @@ class AutoTyperApp:
     def _on_complete(self, elapsed: float, iterations: int) -> None:
         if self._pending_clip is not None:
             clip, self._pending_clip = self._pending_clip, None
-            self._load_clip(clip)
+            # A kill or disarm may have ended this session before its own event
+            # arrived here: re-check instead of trusting the pending clip.
+            if self.settings.clipboard_mode and self._refusal("capture") is None:
+                self._load_clip(clip)
         if self.engine.killed:
             self._phase = "killed"
         else:

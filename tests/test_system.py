@@ -24,13 +24,37 @@ def test_private_copies_are_marked_and_change_the_sequence():
     before = system.read_text()
     try:
         system.copy_text("ordinary")
-        assert not system.clipboard_is_private()
+        assert system.read_copied_text() == "ordinary"
         seq = system.clipboard_sequence()
         system.copy_text("secret", private=True)
         assert system.clipboard_sequence() != seq
-        assert system.clipboard_is_private()
-        assert system.read_text() == "secret"
+        assert system.read_copied_text() is None  # Clipboard Mode never reads it
+        assert system.read_text() == "secret"  # still pasteable
     finally:
+        system.copy_text(before)
+
+
+@windows_only
+def test_a_copy_from_our_own_window_is_not_read_back():
+    # Regression: Ctrl+X in Auto Typer's text box came back as a "new copy" and
+    # replaced the whole box with the cut selection.
+    import tkinter
+
+    before = system.read_text()
+    try:
+        root = tkinter.Tk()
+    except tkinter.TclError as exc:
+        pytest.skip(f"Tk unavailable: {exc}")
+    try:
+        # Shown first, like the app window: Tk 9.0's clipboard_clear crashes on
+        # a root that was withdrawn before it was ever mapped.
+        root.update()
+        root.clipboard_clear()
+        root.clipboard_append("cut from our own box")
+        root.update()
+        assert system.read_copied_text() is None
+    finally:
+        root.destroy()
         system.copy_text(before)
 
 

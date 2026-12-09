@@ -17,10 +17,11 @@ class FakeClipboard:
         self.text, self.private = text, private
         self.seq += 1
 
-    def read(self) -> str:
+    def read(self) -> str | None:
+        """Like system.read_copied_text: None for a private clip."""
         if self.busy:
             raise OSError("in use")
-        return self.text
+        return None if self.private else self.text
 
 
 def watch(clip: FakeClipboard):
@@ -32,8 +33,7 @@ def watch(clip: FakeClipboard):
         got.set()
 
     watcher = ClipboardWatcher(
-        on_copy, sequence=lambda: clip.seq, read=clip.read,
-        is_private=lambda: clip.private, interval=0.01,
+        on_copy, sequence=lambda: clip.seq, read=lambda: clip.read(), interval=0.01,
     )
     return watcher, seen, got
 
@@ -43,10 +43,12 @@ def settle(seconds: float = 0.1) -> None:
 
 
 class TestFilter:
-    def test_new_text_loads_once(self):
+    def test_the_same_text_copied_again_loads_again(self):
+        # Each copy is reported once (by sequence number); copying the same text
+        # again after editing the box must load it again, not be called a repeat.
         f = ClipboardFilter()
         assert f.verdict("hello") == "load"
-        assert f.verdict("hello") == "duplicate"
+        assert f.verdict("hello", current="edited") == "load"
 
     def test_own_writes_never_bounce_back(self):
         # Regression guard: paste mode and phone writes must not reload the box.
@@ -55,9 +57,8 @@ class TestFilter:
         assert f.verdict("pasted chunk") == "own"
         assert f.verdict("someone else's text") == "load"
 
-    def test_private_empty_same_and_oversize_are_skipped(self):
+    def test_empty_same_and_oversize_are_skipped(self):
         f = ClipboardFilter()
-        assert f.verdict("secret", private=True) == "private"
         assert f.verdict("   \n") == "empty"
         assert f.verdict("already here\n", current="already here") == "same"
         assert f.verdict("x" * (MAX_CAPTURE_BYTES + 1)) == "too_long"
@@ -78,17 +79,17 @@ class TestWatcher:
         finally:
             watcher.stop()
 
-    def test_never_reads_a_private_clip(self):
+    def test_never_reports_a_private_clip(self):
         clip = FakeClipboard()
-        reads: list[int] = []
-        original = clip.read
-        clip.read = lambda: (reads.append(1), original())[1]  # type: ignore[method-assign]
-        watcher, seen, _ = watch(clip)
+        watcher, seen, got = watch(clip)
         watcher.start()
         try:
             clip.copy("password", private=True)
             settle()
-            assert seen == [] and reads == []
+            assert seen == []
+            clip.copy("public")
+            assert got.wait(2)
+            assert seen == ["public"]
         finally:
             watcher.stop()
 

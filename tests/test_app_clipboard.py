@@ -58,6 +58,36 @@ def test_a_copy_during_a_session_waits_for_it_to_end(app, monkeypatch):
     assert box(app) == "next text"
 
 
+def test_a_pending_copy_is_dropped_when_a_kill_ends_the_session(app, monkeypatch):
+    # The engine's completion can reach the window before the kill's own event.
+    turn_on(app)
+    app.text_input.insert("1.0", "being typed")
+    monkeypatch.setattr(TypingEngine, "running", property(lambda self: True))
+    app._on_copied("copied mid-session")
+    monkeypatch.setattr(TypingEngine, "running", property(lambda self: False))
+    app._armed.clear()  # the kill landed; _on_arming_changed hasn't run yet
+    app._on_complete(1.0, 1)
+    assert box(app) == "being typed"
+
+
+def test_kill_notices_are_never_rate_limited(app):
+    notices: list[str] = []
+
+    class Tray:
+        def notify(self, message, title):
+            notices.append(message)
+
+        def update_menu(self):
+            pass
+
+    app.tray = Tray()
+    app.app.withdraw()
+    app._toast("Copied text loaded into Auto Typer", throttle=True)
+    app._toast("Kill switch: typing stopped.")
+    app._toast("Copied text loaded into Auto Typer", throttle=True)  # within 3 s: dropped
+    assert notices == ["Copied text loaded into Auto Typer", "Kill switch: typing stopped."]
+
+
 def test_an_oversized_copy_is_reported_not_loaded(app):
     turn_on(app)
     app._on_copied("x" * (256 * 1024 + 1))
