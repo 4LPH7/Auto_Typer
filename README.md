@@ -58,9 +58,20 @@ A modern and customizable auto-typing application built with Python 3.15 and Cus
 5. **Pause / Stop**: use the buttons or your hotkeys. `Esc` always stops. If the active window changed, Auto Typer is paused: press your Pause hotkey in the window you want, or click Resume and then click into that window within 3 seconds.
 6. **Close the window** to keep Auto Typer in the tray. Right-click the tray icon for *Start with Windows*, which starts it hidden at sign-in.
 
-## Phone remote (Android)
+## Bluetooth keyboard (Android, no PC app needed)
 
-Send text from your phone and let the PC type it.
+The Android app can type into any device that accepts a Bluetooth keyboard: a PC, a Mac, an Android or Google TV, another phone. Nothing is installed on that device. Needs Android 9 or later.
+
+1. In the app, open **Bluetooth keyboard** and tap **Allow Bluetooth**.
+2. Tap **Make this phone visible to pair**, then pair "Auto Typer" from the other device's Bluetooth settings.
+3. Back in the app, tap **Connect** next to that device.
+4. Write text (or load a saved snippet), set the options and tap **Start typing**. The other device types into whichever field is active, after the countdown. Pause, resume and stop work from the app or the notification.
+
+Same text language as the desktop app: `{Enter}`, `{Tab}`, `{F1}`–`{F12}`, `{Win+R}`, `{Ctrl+A}` and `{Sleep 500}`. Limits: US keyboard layout (other layouts type different symbols), and characters outside it, such as emoji, are skipped. Some phones do not allow the keyboard role; the app says so.
+
+## Phone remote (Android, over Wi-Fi)
+
+Send text from your phone and let the PC type it. Pick **PC remote** at the top of the app.
 
 1. Install `AutoTyper.apk` from the [latest release](https://github.com/4LPH7/Auto_Typer/releases/latest) on your phone (allow installs from your browser or file manager when Android asks).
 2. On the PC, click **Phone** and switch it **On**. Allow Auto Typer if Windows Firewall asks.

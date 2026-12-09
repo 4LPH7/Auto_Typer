@@ -51,6 +51,14 @@ data class TypingSettings(
     val pasteMode: Boolean = false,
     val focusGuard: Boolean = true,
 ) {
+    /** The same limits the PC applies: out-of-range values are pulled into range. */
+    fun clamped() = copy(
+        speedMs = speedMs.coerceIn(0, 10_000),
+        delayMs = delayMs.coerceIn(0, 10_000),
+        loopCount = loopCount.coerceIn(0, 10_000),
+        jitterPct = jitterPct.coerceIn(0, 100),
+    )
+
     fun toJson(): JSONObject = JSONObject()
         .put("speed_ms", speedMs)
         .put("delay_ms", delayMs)

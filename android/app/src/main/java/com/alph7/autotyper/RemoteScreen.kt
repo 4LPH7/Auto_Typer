@@ -39,13 +39,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 
-private val CASES = listOf(
-    "as_is" to "As is",
-    "uppercase" to "UPPER",
-    "lowercase" to "lower",
-    "sentence_case" to "Sentence",
-)
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RemoteScreen(model: RemoteViewModel) {
@@ -98,48 +91,7 @@ fun RemoteScreen(model: RemoteViewModel) {
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            Text(
-                "Settings",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                NumberField("Key delay", "ms", settings.speedMs, Modifier.weight(1f)) {
-                    model.updateSettings(settings.copy(speedMs = it))
-                }
-                NumberField("Word pause", "ms", settings.delayMs, Modifier.weight(1f)) {
-                    model.updateSettings(settings.copy(delayMs = it))
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                NumberField("Repeat (0 = ∞)", "×", settings.loopCount, Modifier.weight(1f)) {
-                    model.updateSettings(settings.copy(loopCount = it))
-                }
-                NumberField("Jitter", "±%", settings.jitterPct, Modifier.weight(1f)) {
-                    model.updateSettings(settings.copy(jitterPct = it))
-                }
-            }
-            Text(
-                "Letter case",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                CASES.forEachIndexed { index, (value, label) ->
-                    SegmentedButton(
-                        selected = settings.capsMode == value,
-                        onClick = { model.updateSettings(settings.copy(capsMode = value)) },
-                        shape = SegmentedButtonDefaults.itemShape(index = index, count = CASES.size),
-                    ) { Text(label) }
-                }
-            }
-
-            SettingSwitch("Paste instead of typing", settings.pasteMode) {
-                model.updateSettings(settings.copy(pasteMode = it))
-            }
-            SettingSwitch("Pause if the window changes", settings.focusGuard) {
-                model.updateSettings(settings.copy(focusGuard = it))
-            }
+            TypingSettingsForm(settings, model::updateSettings, showPcOptions = true)
 
             StatusPanel(status)
             Controls(model, status)
@@ -203,36 +155,4 @@ private fun Controls(model: RemoteViewModel, status: PcStatus?) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
-}
-
-@Composable
-private fun SettingSwitch(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onChange)
-    }
-}
-
-/** A whole-number field with its unit; keeps what the person typed while it's not a number. */
-@Composable
-private fun NumberField(
-    label: String,
-    unit: String,
-    value: Int,
-    modifier: Modifier,
-    onChange: (Int) -> Unit,
-) {
-    var typed by remember(value) { mutableStateOf(value.toString()) }
-    OutlinedTextField(
-        value = typed,
-        onValueChange = { input ->
-            typed = input.filter(Char::isDigit).take(5)
-            typed.toIntOrNull()?.let(onChange)
-        },
-        label = { Text(label, maxLines = 1) },
-        suffix = { Text(unit) },
-        singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-        modifier = modifier,
-    )
 }

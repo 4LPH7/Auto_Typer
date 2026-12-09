@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Android: Bluetooth keyboard, no PC app needed.** The phone pairs with a PC, Mac, TV or another
+  phone and types into it. Same text language (`{Enter}`, `{Win+R}`, `{Sleep 500}`), speed, jitter,
+  repeat, letter case, countdown, pause/resume/stop (also from the notification), and saved snippets.
+  The PC remote moved to a second mode. US layout only; characters outside it are skipped.
+- Privacy policy (`docs/privacy-policy.md`) and an app bundle (`AutoTyper.aab`) in tagged releases,
+  for the Play Store.
+
+### Changed
+- Android needs Android 9 (API 28) or later.
+
 ## 2.3.0 — 2026-11-17
 
 ### Added
