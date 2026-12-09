@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::arming::{self, Refusal, Source};
 use crate::config::Settings;
@@ -180,11 +180,14 @@ pub struct Remote<H: RemoteHost> {
     failures: Mutex<HashMap<String, Vec<Instant>>>,
     last_start_id: Mutex<Option<Value>>,
     last_seen: Mutex<Option<Instant>>,
-    // The desktop's master switch, mirrored here so a refusal never waits on the
-    // desktop app (and comes before the duplicate-request shortcut).
-    armed: AtomicBool,
-    kill_lock: AtomicBool,
+    // The desktop's master switch and kill lock, mirrored here so a refusal never
+    // waits on the desktop app (and comes before the duplicate-request shortcut).
+    // One atomic for both, so a reader never sees half of an update.
+    arming: AtomicU8,
 }
+
+const ARMED: u8 = 1;
+const KILL_LOCK: u8 = 2;
 
 impl<H: RemoteHost> Remote<H> {
     pub fn new(host: H, code: String) -> Self {
@@ -194,22 +197,22 @@ impl<H: RemoteHost> Remote<H> {
             failures: Mutex::new(HashMap::new()),
             last_start_id: Mutex::new(None),
             last_seen: Mutex::new(None),
-            armed: AtomicBool::new(true),
-            kill_lock: AtomicBool::new(false),
+            arming: AtomicU8::new(ARMED),
         }
     }
 
     /// Mirror the desktop's master switch and kill lock.
     pub fn set_arming(&self, armed: bool, kill_lock: bool) {
-        self.armed.store(armed, Ordering::SeqCst);
-        self.kill_lock.store(kill_lock, Ordering::SeqCst);
+        let bits = if armed { ARMED } else { 0 } | if kill_lock { KILL_LOCK } else { 0 };
+        self.arming.store(bits, Ordering::SeqCst);
     }
 
     fn check(&self, action: &str) -> Result<(), RemoteError> {
+        let bits = self.arming.load(Ordering::SeqCst);
         arming::check(
             action,
-            self.armed.load(Ordering::SeqCst),
-            self.kill_lock.load(Ordering::SeqCst),
+            bits & ARMED != 0,
+            bits & KILL_LOCK != 0,
             Source::Phone,
         )
         .map_err(refused)

@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -105,14 +106,24 @@ impl Settings {
 
     /// Parse a JSON document; anything unreadable gives the defaults.
     pub fn from_json(text: &str) -> Settings {
-        serde_json::from_str::<serde_json::Value>(text)
+        Self::try_from_json(text).unwrap_or_default()
+    }
+
+    /// Parse a JSON document (migrated and clamped), or None if it can't be read.
+    pub fn try_from_json(text: &str) -> Option<Settings> {
+        let mut value = serde_json::from_str::<serde_json::Value>(text).ok()?;
+        migrate(&mut value);
+        serde_json::from_value::<Settings>(value)
             .ok()
-            .and_then(|mut value| {
-                migrate(&mut value);
-                serde_json::from_value::<Settings>(value).ok()
-            })
             .map(|s| s.validated())
-            .unwrap_or_default()
+    }
+
+    /// The defaults on Standby, for a settings file that exists but is unreadable.
+    pub fn fail_closed() -> Settings {
+        Settings {
+            armed: false,
+            ..Settings::default()
+        }
     }
 
     /// The start delay to apply, in milliseconds: 0 when the delay is switched off.
@@ -129,24 +140,41 @@ impl Settings {
     }
 }
 
-/// Load from `path` (or the default path). Missing or corrupt files give defaults.
+/// Load from `path` (or the default path). A missing file gives the defaults.
+///
+/// A file that exists but can't be read gives the defaults on Standby: it may
+/// have held a kill lock, and losing the file must not silently re-arm typing.
 pub fn load_settings(path: Option<&Path>) -> Settings {
     let path = path.map(Path::to_path_buf).unwrap_or_else(settings_path);
-    match fs::read_to_string(path) {
-        Ok(text) => Settings::from_json(&text),
-        Err(_) => Settings::default(),
+    match fs::read_to_string(&path) {
+        Ok(text) => Settings::try_from_json(&text).unwrap_or_else(Settings::fail_closed),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+        Err(_) => Settings::fail_closed(),
     }
 }
 
 /// Persist to `path` (or the default path). Returns false on any IO error.
+///
+/// Written to a temporary file and renamed over the old one, so a crash or two
+/// concurrent saves never leave a half-written settings file.
 pub fn save_settings(settings: &Settings, path: Option<&Path>) -> bool {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = path.map(Path::to_path_buf).unwrap_or_else(settings_path);
     if let Some(parent) = path.parent() {
         if fs::create_dir_all(parent).is_err() {
             return false;
         }
     }
-    fs::write(path, settings.to_json()).is_ok()
+    let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{unique}.tmp", std::process::id()));
+    if fs::write(&tmp, settings.to_json()).is_err() {
+        return false;
+    }
+    let renamed = fs::rename(&tmp, &path).is_ok(); // replaces the old file, also on Windows
+    if !renamed {
+        let _ = fs::remove_file(&tmp);
+    }
+    renamed
 }
 
 #[cfg(test)]
@@ -185,6 +213,32 @@ mod tests {
             Settings::default()
         );
         assert_eq!(Settings::from_json("{not json"), Settings::default());
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_loads_on_standby() {
+        let dir = std::env::temp_dir().join(format!("at-cfg-bad-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"kill_lock": true, "speed_ms": "fast"}"#).unwrap();
+        let loaded = load_settings(Some(&path));
+        assert!(!loaded.armed, "a lost kill lock must not re-arm typing");
+        assert_eq!(loaded.speed_ms, Settings::default().speed_ms);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_leaves_no_temporary_files() {
+        let dir = std::env::temp_dir().join(format!("at-cfg-tmp-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        assert!(save_settings(&Settings::default(), Some(&path)));
+        assert!(save_settings(&Settings::default(), Some(&path)));
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("settings.json")]);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -1,11 +1,11 @@
 """Tests for settings persistence."""
 
 import json
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 
 from auto_typer import _core
-from auto_typer.config import Settings, load_settings, save_settings
+from auto_typer.config import Settings, load_settings, save_settings, settings_to_json
 from auto_typer.keys import CapsMode
 
 DATA = Path(__file__).parent / "data"
@@ -31,8 +31,7 @@ def test_python_and_rust_settings_have_the_same_fields():
 
 def test_python_and_rust_defaults_agree():
     rust = json.loads(_core.load_settings_json("no/such/file.json"))
-    python = json.loads(_core.validate_settings_json(json.dumps({})))
-    assert rust == python
+    assert rust == json.loads(settings_to_json(Settings()))
     assert Settings() == load_settings(Path("no/such/file.json"))
 
 
@@ -62,10 +61,11 @@ def test_load_missing_file_returns_defaults(tmp_path):
     assert load_settings(tmp_path / "missing.json") == Settings()
 
 
-def test_load_corrupt_file_returns_defaults(tmp_path):
+def test_load_corrupt_file_returns_defaults_on_standby(tmp_path):
+    # The lost file may have held a kill lock: fail closed, don't re-arm typing.
     path = tmp_path / "settings.json"
     path.write_text("{not json", encoding="utf-8")
-    assert load_settings(path) == Settings()
+    assert load_settings(path) == replace(Settings(), armed=False)
 
 
 def test_load_ignores_unknown_fields(tmp_path):
@@ -77,7 +77,7 @@ def test_load_ignores_unknown_fields(tmp_path):
 def test_load_rejects_bad_types(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text(json.dumps({"speed_ms": "fast", "loop_count": None}), encoding="utf-8")
-    assert load_settings(path) == Settings()
+    assert load_settings(path) == replace(Settings(), armed=False)
 
 
 def test_validated_clamps_ranges():

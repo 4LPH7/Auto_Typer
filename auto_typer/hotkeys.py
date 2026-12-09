@@ -134,20 +134,31 @@ class HotkeyManager:
         with self._lock:
             repeat = name in self._pressed  # Windows auto-repeats a held key
             self._pressed.add(name)
-            if self._capturing:
+            matches = (
+                not repeat and bool(self._hotkey)
+                and canonical(self._pressed) == canonical(self._hotkey)
+            )
+            if self._capturing and matches:
+                # The current combination still works while a new one is being
+                # recorded (the kill switch must never be off): fire it and end
+                # the capture, keeping the combination as it was.
+                fire_trigger = True
+                fire_captured = sorted(self._hotkey)
+                self._capturing = False
+            elif self._capturing:
                 # Capture completes as soon as a non-modifier joins the
                 # combination; a bare modifier completes on its release.
                 if not _is_modifier(name):
                     fire_captured = sorted(self._pressed)
                     self._hotkey = frozenset(fire_captured)
                     self._capturing = False
-            elif not repeat and self._hotkey and canonical(self._pressed) == canonical(self._hotkey):
+            elif matches:
                 fire_trigger = True
 
+        if fire_trigger:
+            self._on_trigger()
         if fire_captured is not None:
             self._on_captured(fire_captured)
-        elif fire_trigger:
-            self._on_trigger()
 
     def _on_release(self, key: Any, injected: bool = False) -> None:
         if injected:  # the app's own typing, e.g. a typed {Esc}

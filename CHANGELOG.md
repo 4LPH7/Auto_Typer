@@ -23,6 +23,11 @@
   extension (`auto_typer._core`); the Python app is a thin layer over it.
 
 ### Fixed
+- **Settings are written safely.** Saves go to a temporary file that replaces the old one, so a crash
+  can't leave a half-written `settings.json`. A file that exists but can't be read now starts Auto
+  Typer on Standby (other settings reset to defaults), so a lost kill lock never re-arms typing.
+- **Hotkeys can't clash.** A combination already used by another hotkey is refused, the kill hotkey
+  needs Ctrl, Alt, Win or a function key, and a hotkey keeps working while you record a new one.
 - **Stop answers within one keystroke**, even at the slowest speed. It used to finish the current
   chunk of up to 8 keystrokes first, which at 10 s per key took over a minute.
 - **Esc stops once.** It used to fire a stop for every hotkey listener (three times).

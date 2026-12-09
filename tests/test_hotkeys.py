@@ -2,7 +2,7 @@
 
 from pynput.keyboard import Key, KeyCode
 
-from auto_typer.hotkeys import HotkeyManager
+from auto_typer.hotkeys import HotkeyManager, canonical
 
 
 def make_manager(names: list[str]) -> tuple[HotkeyManager, list[str]]:
@@ -80,6 +80,18 @@ def test_saved_side_names_match_the_other_side():
     manager._on_press(Key.ctrl_r, False)
     manager._on_press(KeyCode(vk=0x54, char=""), False)
     assert fired == ["trigger"]
+
+
+def test_the_current_hotkey_still_fires_while_a_new_one_is_recorded():
+    # Regression: clicking "Kill hotkey" to change it disabled the kill switch
+    # until the next key, and that key (even a letter) became the new kill hotkey.
+    manager, fired = make_manager(["ctrl", "alt", "backspace"])
+    manager.begin_capture()
+    manager._on_press(Key.ctrl_l, False)
+    manager._on_press(Key.alt_l, False)
+    manager._on_press(Key.backspace, False)
+    assert fired == ["trigger", "captured ['alt', 'backspace', 'ctrl']"]
+    assert canonical(manager.hotkey_names()) == {"ctrl", "alt", "backspace"}
 
 
 def test_esc_stops_only_where_asked():
