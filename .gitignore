@@ -1,9 +1,13 @@
 # Python
 __pycache__/
 *.py[cod]
+*.pdb
 *.egg-info/
 build/
 dist/
+
+# Rust
+rust/target/
 
 # Environments
 .venv/
@@ -11,3 +15,4 @@ venv/
 
 # Tooling
 .pytest_cache/
+.claude-flow/

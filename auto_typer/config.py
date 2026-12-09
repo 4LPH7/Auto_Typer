@@ -2,26 +2,22 @@
 
 Settings are stored in ``%APPDATA%/AutoTyper/settings.json`` on Windows
 (falling back to the user's home directory elsewhere) and survive restarts.
+The file format and validation are implemented in the Rust core.
 """
 
 from __future__ import annotations
 
 import json
-import os
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
+from . import _core
 from .keys import CapsMode
-
-_SETTINGS_DIR_NAME = "AutoTyper"
-_SETTINGS_FILE_NAME = "settings.json"
 
 
 def settings_path() -> Path:
     """Return the platform-appropriate settings file path."""
-    appdata = os.environ.get("APPDATA")
-    base = Path(appdata) if appdata else Path.home()
-    return base / _SETTINGS_DIR_NAME / _SETTINGS_FILE_NAME
+    return Path(_core.settings_path())
 
 
 @dataclass(slots=True)
@@ -45,42 +41,33 @@ class Settings:
 
     def validated(self) -> Settings:
         """Return a copy with out-of-range values clamped to safe defaults."""
-        return replace(
-            self,
-            speed_ms=max(0, min(self.speed_ms, 10_000)),
-            delay_ms=max(0, min(self.delay_ms, 10_000)),
-            loop_count=max(0, min(self.loop_count, 10_000)),
-            human_jitter_pct=max(0, min(self.human_jitter_pct, 100)),
-            start_countdown_s=max(0, min(self.start_countdown_s, 30)),
-        )
+        return settings_from_json(_core.validate_settings_json(settings_to_json(self)))
+
+
+def settings_to_json(settings: Settings) -> str:
+    """The JSON form the Rust core reads."""
+    payload = asdict(settings)
+    payload["caps_mode"] = settings.caps_mode.value
+    return json.dumps(payload)
+
+
+def settings_from_dict(data: dict) -> Settings:
+    """Build settings from a dict, ignoring unknown keys."""
+    known = {f.name for f in fields(Settings)}
+    values = {k: v for k, v in data.items() if k in known}
+    values["caps_mode"] = CapsMode(values.get("caps_mode", CapsMode.AS_IS))
+    return Settings(**values)
+
+
+def settings_from_json(text: str) -> Settings:
+    return settings_from_dict(json.loads(text))
 
 
 def load_settings(path: Path | None = None) -> Settings:
     """Load settings from *path*, tolerating missing or corrupt files."""
-    path = path or settings_path()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return Settings()
-
-    known = {f.name for f in fields(Settings)}
-    data = {k: v for k, v in raw.items() if k in known}
-    try:
-        data["caps_mode"] = CapsMode(data.get("caps_mode", CapsMode.AS_IS))
-        data["hotkey"] = [str(k) for k in data.get("hotkey", [])]
-        return Settings(**data).validated()
-    except (TypeError, ValueError):
-        return Settings()
+    return settings_from_json(_core.load_settings_json(str(path) if path else None))
 
 
 def save_settings(settings: Settings, path: Path | None = None) -> bool:
     """Persist *settings* as JSON. Returns True on success."""
-    path = path or settings_path()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = asdict(settings)
-        payload["caps_mode"] = settings.caps_mode.value
-        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        return True
-    except OSError:
-        return False
+    return _core.save_settings_json(settings_to_json(settings), str(path) if path else None)

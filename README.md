@@ -80,6 +80,18 @@ Send text from your phone and let the PC type it. Pick **PC remote** at the top 
 
 The phone and PC must be on the same Wi-Fi. The remote is off every time Auto Typer starts, and switching it off and on makes a new code. The protocol is in [docs/remote-protocol.md](docs/remote-protocol.md).
 
+## Rust core
+
+The tokenizer, typing engine, settings and phone-remote server are written in Rust (`rust/core`) and exposed to Python as `auto_typer._core` (`rust/py`, built with [maturin](https://www.maturin.rs)). The Python code is a thin layer over it.
+
+```bash
+.venv\Scripts\pip install maturin
+.venv\Scripts\maturin develop -m rust/py/Cargo.toml   # build and install into the venv
+cargo test --manifest-path rust/Cargo.toml              # Rust unit and HTTP tests
+```
+
+`pip install -e .` also builds the native module through maturin. The phone-remote wire protocol is unchanged.
+
 ## Standalone Executable
 
 Build a one-file Windows executable (no Python required to run it):
