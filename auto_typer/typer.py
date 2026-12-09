@@ -9,6 +9,7 @@ replace them after construction.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -22,6 +23,9 @@ PASTE_KEY = "ctrl+v"
 # The target reads the clipboard when it gets to the Ctrl+V, not when it's
 # sent; wait this long before replacing the clipboard for the next paste.
 PASTE_SETTLE_S = 0.2
+# After a kill, how long the writer gets to stop on its own before the engine
+# releases its held modifiers from outside.
+KILL_RELEASE_WAIT_S = 0.25
 
 
 class Writer(Protocol):
@@ -36,10 +40,20 @@ class Writer(Protocol):
 
 class PynputWriter:
     """The default writer: pynput's controller, which sends Unicode input on
-    Windows so accents, symbols and non-Latin scripts type correctly."""
+    Windows so accents, symbols and non-Latin scripts type correctly.
 
-    def __init__(self) -> None:
-        self._controller: Any = None
+    *cancel* ends a chunk mid-way: it is checked before every keystroke and the
+    pause after each keystroke waits on it, so stop and kill land within one
+    keystroke instead of after the whole chunk. Modifiers this writer pressed are
+    tracked and released on the way out; keys the user is holding are never
+    touched.
+    """
+
+    def __init__(self, cancel: threading.Event | None = None, controller: Any = None) -> None:
+        self._cancel = cancel or threading.Event()
+        self._controller: Any = controller
+        self._held: list[object] = []  # modifiers this writer pressed, in press order
+        self._held_lock = threading.Lock()
 
     def __call__(self, chunk: str, keys: list[str], interval: float) -> None:
         from pynput.keyboard import Controller, Key, KeyCode
@@ -48,18 +62,40 @@ class PynputWriter:
             self._controller = Controller()
         keyboard = self._controller
         named = _pynput_keys(Key)
+        cancel = self._cancel
 
         for char in chunk:
+            if cancel.is_set():
+                return
             if char == "\r":
                 continue  # Windows line endings: the "\n" presses Enter
             keyboard.tap(named.get(char) or KeyCode.from_char(char))
-            time.sleep(interval)
+            if cancel.wait(interval):
+                return
         for name in keys:
+            if cancel.is_set():
+                return
             *modifiers, last = name.split("+")
             key = named.get(last) or KeyCode.from_char(last)
-            with keyboard.pressed(*(named[m] for m in modifiers)):
+            try:
+                for modifier in modifiers:
+                    keyboard.press(named[modifier])
+                    with self._held_lock:
+                        self._held.append(named[modifier])
                 keyboard.tap(key)
-            time.sleep(interval)
+            finally:
+                self.release_held()
+            if cancel.wait(interval):
+                return
+
+    def release_held(self) -> None:
+        """Release every modifier this writer still holds. Safe from any thread
+        and idempotent: the held list is swapped out atomically, so two callers
+        never release the same key twice."""
+        with self._held_lock:
+            held, self._held = self._held, []
+        for key in reversed(held):
+            self._controller.release(key)
 
 
 _PYNPUT_NAMES = {
@@ -94,7 +130,10 @@ class TypingEngine:
         """Callbacks receive: countdown seconds remaining, (chars done, total),
         (elapsed seconds, completed iterations), and nothing when the focus
         guard pauses the session."""
-        self._writer: Writer = writer or PynputWriter()
+        # Set by stop and kill so the default writer breaks off mid-chunk; never
+        # by pause, which would drop characters the engine already counted.
+        self._cancel = threading.Event()
+        self._writer: Writer = writer or PynputWriter(self._cancel)
         self._clipboard = clipboard
         self._foreground = foreground
         self._on_countdown = on_countdown
@@ -150,21 +189,48 @@ class TypingEngine:
     def paused(self) -> bool:
         return self._core.paused
 
+    @property
+    def killed(self) -> bool:
+        """True when the kill switch ended the current or last session."""
+        return self._core.killed
+
     def start(self, text: str, settings: Settings) -> bool:
         """Begin a typing session. Returns False if one is already running."""
+        if self._core.running:
+            return False
+        self._cancel.clear()
         return self._core.start(text, settings_to_json(settings))
 
     def stop(self) -> None:
-        """Request the session to stop (interrupts countdown and pause)."""
+        """Stop the session within one keystroke (interrupts countdown, pauses,
+        ``{Sleep}`` and a chunk in progress)."""
+        self._cancel.set()
         self._core.stop()
+
+    def kill(self) -> None:
+        """Stop at once, from any thread, without blocking: safe inside a global
+        hotkey callback. Releases held modifiers even if the writer is stuck."""
+        self._cancel.set()
+        self._core.kill()
+        threading.Thread(target=self._release_after_kill, daemon=True, name="kill-release").start()
+
+    def _release_after_kill(self) -> None:
+        # The writer releases its own modifiers when it breaks off. Only if it is
+        # still busy after a moment, release them from here.
+        deadline = time.monotonic() + KILL_RELEASE_WAIT_S
+        while self._core.running and time.monotonic() < deadline:
+            time.sleep(0.01)
+        release = getattr(self._writer, "release_held", None)
+        if self._core.running and release is not None:
+            release()
 
     def pause(self) -> None:
         self._core.pause()
 
-    def resume(self, countdown_s: int = 0) -> None:
+    def resume(self, countdown_s: float = 0) -> None:
         """Continue typing into whichever window is active then, after counting
         down *countdown_s* seconds (time to click back into the target)."""
-        self._core.resume(countdown_s)
+        self._core.resume(round(countdown_s * 1000))
 
 
 __all__ = [

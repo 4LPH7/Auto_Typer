@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Added
+- **Kill switch.** A red Kill button, a tray item, the phone remote, or `Ctrl+Alt+Backspace`
+  (rebindable) stops typing at once — mid-word, mid-countdown, mid-`{Sleep}` — releases any keys
+  Auto Typer was holding, and puts it on Standby. Only the PC can switch it back on.
+- **Enabled / Standby master switch** in the header and the tray: on Standby no hotkey, button or
+  phone request starts typing, and Auto Typer keeps running.
+- **Start delay you can set or switch off.** 0–30 s in 0.1 s steps (was a fixed 3 s countdown);
+  older settings files keep their countdown. The phone remote can send it too.
 - **Android: Bluetooth keyboard, no PC app needed.** The phone pairs with a PC, Mac, TV or another
   phone and types into it. Same text language (`{Enter}`, `{Win+R}`, `{Sleep 500}`), speed, jitter,
   repeat, letter case, countdown, pause/resume/stop (also from the notification), and saved snippets.
@@ -16,6 +23,8 @@
   extension (`auto_typer._core`); the Python app is a thin layer over it.
 
 ### Fixed
+- **Stop answers within one keystroke**, even at the slowest speed. It used to finish the current
+  chunk of up to 8 keystrokes first, which at 10 s per key took over a minute.
 - **Esc stops once.** It used to fire a stop for every hotkey listener (three times).
 - **Hotkeys match either Ctrl/Alt/Shift/Win key.** A hotkey saved with the left Ctrl now also fires
   with the right one, and generic names (`ctrl`) match both sides.

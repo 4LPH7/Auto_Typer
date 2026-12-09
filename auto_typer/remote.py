@@ -91,6 +91,11 @@ class RemoteServer:
         age = self._core.last_seen_age
         return 0.0 if age is None else time.monotonic() - age
 
+    def set_arming(self, armed: bool, kill_lock: bool) -> None:
+        """Mirror the master switch so phone requests are refused without
+        waiting on the desktop (safe from any thread)."""
+        self._core.set_arming(armed, kill_lock)
+
     def start(self) -> None:
         """Start serving with a fresh pairing code."""
         self._core.start(self._host, self._port)

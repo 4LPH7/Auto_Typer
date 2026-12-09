@@ -89,6 +89,12 @@ impl<H: RemoteHost + 'static> RemoteServer<H> {
     pub fn remote(&self) -> &Remote<H> {
         &self.remote
     }
+
+    /// A shared handle to the request handler, usable without borrowing the
+    /// server (for example while another thread is inside `stop`).
+    pub fn remote_handle(&self) -> Arc<Remote<H>> {
+        Arc::clone(&self.remote)
+    }
 }
 
 impl<H: RemoteHost + 'static> Drop for RemoteServer<H> {

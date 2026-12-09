@@ -31,13 +31,22 @@ class Settings:
     dark_mode: bool = True
     loop_count: int = 1  # 0 = infinite
     human_jitter_pct: int = 0  # ±% random speed variation, 0 = off
-    start_countdown_s: int = 3  # countdown before typing begins
+    start_delay_ms: int = 3000  # wait before typing begins (0–30 000), when enabled
+    start_delay_enabled: bool = True  # off: typing starts the moment it is triggered
     start_hotkey: list[str] = field(default_factory=list)  # pynput key names, empty = disabled
     pause_hotkey: list[str] = field(default_factory=list)  # pynput key names, empty = disabled
     stop_hotkey: list[str] = field(default_factory=list)  # pynput key names, empty = disabled
+    kill_hotkey: list[str] = field(default_factory=lambda: ["ctrl", "alt", "backspace"])
     run_in_background: bool = True  # closing the window hides it to the tray
     paste_mode: bool = False  # put the text on the clipboard and press Ctrl+V instead of typing
     focus_guard: bool = True  # pause if the active window changes while typing
+    # Master switch and kill lock. Written only by the app's arm/kill paths, never
+    # from the settings form or the phone's settings (see AutoTyperApp._arm/_kill).
+    armed: bool = True
+    kill_lock: bool = False
+
+    # Every field must also exist in rust/core/src/config.rs: the Rust side reads,
+    # validates and saves settings, and drops fields it doesn't know.
 
     def validated(self) -> Settings:
         """Return a copy with out-of-range values clamped to safe defaults."""

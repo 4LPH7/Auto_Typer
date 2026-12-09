@@ -7,9 +7,11 @@ drains, so Tk is never touched off-thread.
 
 from __future__ import annotations
 
+import math
 import os
 import queue
 import sys
+import threading
 import time
 import tkinter
 import tkinter.filedialog
@@ -21,7 +23,7 @@ from typing import Any
 import customtkinter as ctk
 import segno
 
-from . import system
+from . import _core, system
 from .background import SingleInstance, start_tray, write_icon
 from .config import Settings, load_settings, save_settings, settings_path
 from .hotkeys import HotkeyManager
@@ -50,6 +52,10 @@ PRIMARY_HOVER = ("#3a3d40", "#dedede")
 ON_PRIMARY = ("#ffffff", "#000000")
 ACCENT = ("#4d7c0f", "#c6f24e")
 WARNING = ("#a16207", "#e5a93b")
+# The kill switch alone uses the danger colour, so it can't be mistaken for Stop.
+DANGER = ("#b42318", "#f97066")
+DANGER_HOVER = ("#912018", "#fda29b")
+ON_DANGER = ("#ffffff", "#1a0402")
 
 # Segoe UI is the native Windows face; elsewhere use CustomTkinter's default.
 _FONT = "Segoe UI" if sys.platform == "win32" else None
@@ -97,6 +103,17 @@ class AutoTyperApp:
         self._shown_running: bool | None = None
         self._stop_requested = False
         self.current_hotkey_type: str | None = None
+        # Master switch and kill lock. These events are the truth for every
+        # thread (hotkeys, server, tray, Tk); Settings mirrors them for saving.
+        # The lock makes "check armed, then start" and "kill" atomic, so a kill
+        # can never land between a start's check and the engine starting.
+        self._armed = threading.Event()
+        self._kill_lock = threading.Event()
+        if self.settings.armed:
+            self._armed.set()
+        if self.settings.kill_lock:
+            self._kill_lock.set()
+        self._arm_lock = threading.Lock()
 
         self.engine = TypingEngine(
             on_countdown=self._emit(self._on_countdown),
@@ -121,8 +138,16 @@ class AutoTyperApp:
             on_captured=self._emit(self._on_hotkey_captured),
         )
         self.stop_hotkeys.set_hotkey(self.settings.stop_hotkey)
+        # The kill hotkey acts straight from the keyboard hook's thread: no Tk
+        # queue to wait behind (a modal dialog would stall it).
+        self.kill_hotkeys = HotkeyManager(
+            on_trigger=self._kill,
+            on_captured=self._emit(self._on_hotkey_captured),
+        )
+        self.kill_hotkeys.set_hotkey(self.settings.kill_hotkey)
         self._hotkey_managers = {
             "start": self.hotkeys, "pause": self.pause_hotkeys, "stop": self.stop_hotkeys,
+            "kill": self.kill_hotkeys,
         }
         self._countdown_left = 0
         self._runs = 1
@@ -130,6 +155,7 @@ class AutoTyperApp:
         self.remote = RemoteServer(
             lambda: self._remote_status, lambda: self.settings, self._remote_command
         )
+        self.remote.set_arming(self._armed.is_set(), self._kill_lock.is_set())
         self._phone_dialog: ctk.CTkToplevel | None = None
         self._phone_label = ""
 
@@ -197,6 +223,14 @@ class AutoTyperApp:
             text_color=TEXT,
         )
         self.phone_button.pack(side="right", padx=(0, 8))
+        # Master switch: Enabled arms every trigger, Standby disarms them all.
+        self.arm_switch = ctk.CTkSwitch(
+            header, text="", command=self._on_arm_switch, font=self.font_small,
+            text_color=MUTED, fg_color=RAISED, progress_color=ACCENT,
+            button_color=TEXT, button_hover_color=TEXT, switch_width=36, switch_height=18,
+        )
+        self.arm_switch.pack(side="right", padx=(0, 12))
+        self._show_arming()
 
     def _small_toggle(
         self, parent: Any, values: list[str], command: Callable[[str], None]
@@ -259,9 +293,12 @@ class AutoTyperApp:
 
         hotkeys = ctk.CTkFrame(grid, fg_color="transparent")
         hotkeys.grid(row=2, column=0, columnspan=4, sticky="ew")
-        hotkeys.grid_columnconfigure((0, 1, 2), weight=1, uniform="hotkeys")
+        hotkeys.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="hotkeys")
         self.hotkey_buttons: dict[str, ctk.CTkButton] = {}
-        kinds = (("start", "Start hotkey"), ("pause", "Pause hotkey"), ("stop", "Stop hotkey"))
+        kinds = (
+            ("start", "Start hotkey"), ("pause", "Pause hotkey"), ("stop", "Stop hotkey"),
+            ("kill", "Kill hotkey"),
+        )
         for col, (kind, label) in enumerate(kinds):
             cell = ctk.CTkFrame(hotkeys, fg_color="transparent")
             cell.grid(row=0, column=col, sticky="ew", padx=6, pady=6)
@@ -284,6 +321,12 @@ class AutoTyperApp:
         self.paste_switch.pack(side="left", fill="x", expand=True)
         self.focus_switch = self._switch(options, "Pause if the window changes")
         self.focus_switch.pack(side="left", fill="x", expand=True)
+
+        self.start_delay_entry = self._number_field(grid, 0, "Start delay", "s", row=4)
+        delay_cell = ctk.CTkFrame(grid, fg_color="transparent")
+        delay_cell.grid(row=4, column=1, columnspan=3, sticky="sew", padx=6, pady=(6, 12))
+        self.start_delay_switch = self._switch(delay_cell, "Count down before typing")
+        self.start_delay_switch.pack(side="left")
 
     def _switch(self, parent: Any, text: str) -> ctk.CTkSwitch:
         return ctk.CTkSwitch(
@@ -329,6 +372,12 @@ class AutoTyperApp:
         )
         self.stop_button = ctk.CTkButton(row, text="Stop", command=self.stop_typing, **secondary)
         self.pause_button = ctk.CTkButton(row, text="Pause", command=self.toggle_pause, **secondary)
+        # Always visible and rightmost; packed first so the swapping buttons sit to its left.
+        self.kill_button = ctk.CTkButton(
+            row, text="Kill", command=self._kill, width=72, height=36, corner_radius=18,
+            font=self.font_strong, fg_color=DANGER, hover_color=DANGER_HOVER, text_color=ON_DANGER,
+        )
+        self.kill_button.pack(side="right", padx=(8, 0))
 
     # ------------------------------------------------------------- helpers
 
@@ -341,10 +390,12 @@ class AutoTyperApp:
         )
         return row
 
-    def _number_field(self, grid: ctk.CTkFrame, col: int, label: str, unit: str) -> ctk.CTkEntry:
+    def _number_field(
+        self, grid: ctk.CTkFrame, col: int, label: str, unit: str, row: int = 0
+    ) -> ctk.CTkEntry:
         """Label above a pill-shaped field with its unit inside, on the right."""
         cell = ctk.CTkFrame(grid, fg_color="transparent")
-        cell.grid(row=0, column=col, sticky="ew", padx=6, pady=6)
+        cell.grid(row=row, column=col, sticky="ew", padx=6, pady=6)
         ctk.CTkLabel(cell, text=label, font=self.font_small, text_color=MUTED, anchor="w").pack(
             fill="x", pady=(0, 4)
         )
@@ -392,9 +443,13 @@ class AutoTyperApp:
             entry.insert(0, str(value))
         self.caps_mode = settings.caps_mode
         self.caps_segmented.set(_CASE_LABELS[self.caps_mode])
+        self.start_delay_entry.delete(0, "end")
+        self.start_delay_entry.insert(0, f"{settings.start_delay_ms / 1000:g}")
         for switch, on in ((self.paste_switch, settings.paste_mode),
-                           (self.focus_switch, settings.focus_guard)):
+                           (self.focus_switch, settings.focus_guard),
+                           (self.start_delay_switch, settings.start_delay_enabled)):
             switch.select() if on else switch.deselect()
+        # Never armed / kill_lock: only _set_armed and _kill change those.
 
     def _apply_settings_to_ui(self) -> None:
         self._set_fields(self.settings)
@@ -455,6 +510,9 @@ class AutoTyperApp:
     def _update_status(self) -> None:
         running = self.engine.running
         phase = "paused" if running and self.engine.paused else self._phase
+        if not running and phase in ("ready", "done", "stopped") and not self._armed.is_set():
+            phase = "standby"
+        delay_s = self.settings.start_delay_ms / 1000 if self.settings.start_delay_enabled else 0
         progress = f"{self._done} of {self._total} keystrokes"
         elapsed = _duration(self.engine.elapsed)
         if phase == "done" and self._runs > 1:
@@ -464,8 +522,21 @@ class AutoTyperApp:
         title, detail, colour = {
             "ready": (
                 "Ready",
-                f"Types into the active window after a {self.settings.start_countdown_s} s countdown",
+                f"Types into the active window after a {delay_s:g} s countdown"
+                if delay_s else "Types into the active window as soon as you start",
                 FAINT,
+            ),
+            "standby": (
+                "Standby",
+                "Kill switch used. Switch Enabled on to type again"
+                if self._kill_lock.is_set()
+                else "Hotkeys, the phone and Start are off until you switch Enabled on",
+                DANGER if self._kill_lock.is_set() else WARNING,
+            ),
+            "killed": (
+                "Killed",
+                "Typing stopped. Auto Typer is on Standby until you switch Enabled on",
+                DANGER,
             ),
             "empty": ("Nothing to type", "Add some text above first", WARNING),
             "countdown": (
@@ -507,6 +578,8 @@ class AutoTyperApp:
             "done": self._done,
             "total": self._total,
             "elapsed_s": round(self.engine.elapsed, 1),
+            "armed": self._armed.is_set(),
+            "kill_lock": self._kill_lock.is_set(),
             "settings": {
                 "speed_ms": settings.speed_ms,
                 "delay_ms": settings.delay_ms,
@@ -515,6 +588,8 @@ class AutoTyperApp:
                 "caps_mode": settings.caps_mode.value,
                 "paste_mode": settings.paste_mode,
                 "focus_guard": settings.focus_guard,
+                "start_delay_ms": settings.start_delay_ms,
+                "start_delay_enabled": settings.start_delay_enabled,
             },
         }
         self._update_phone_button()
@@ -569,9 +644,18 @@ class AutoTyperApp:
         self.settings.delay_ms = int_or(self.delay_entry, self.settings.delay_ms)
         self.settings.loop_count = int_or(self.loop_entry, self.settings.loop_count)
         self.settings.human_jitter_pct = int_or(self.jitter_entry, self.settings.human_jitter_pct)
+        def ms_or(entry: ctk.CTkEntry, default: int) -> int:
+            try:
+                seconds = float(entry.get().replace(",", "."))
+            except ValueError:
+                return default
+            return round(seconds * 1000) if math.isfinite(seconds) else default
+
         self.settings.caps_mode = self.caps_mode
         self.settings.paste_mode = bool(self.paste_switch.get())
         self.settings.focus_guard = bool(self.focus_switch.get())
+        self.settings.start_delay_ms = ms_or(self.start_delay_entry, self.settings.start_delay_ms)
+        self.settings.start_delay_enabled = bool(self.start_delay_switch.get())
         return self.settings.validated()
 
     def start_typing(self) -> None:
@@ -582,10 +666,16 @@ class AutoTyperApp:
             self._update_status()
             return
         settings = self._collect_settings()
-        if not self.engine.start(text, settings):
-            return  # already running
-        self._phase = "countdown" if settings.start_countdown_s else "typing"
-        self._countdown_left = settings.start_countdown_s
+        with self._arm_lock:  # a kill can't land between this check and the start
+            if self._refusal("start") is not None:
+                self._phase = "standby"
+                self._update_status()
+                return
+            if not self.engine.start(text, settings):
+                return  # already running
+        delay_ms = settings.start_delay_ms if settings.start_delay_enabled else 0
+        self._phase = "countdown" if delay_ms else "typing"
+        self._countdown_left = math.ceil(delay_ms / 1000)
         self._done, self._total = 0, keystrokes(tokenize(text))
         self._stop_requested = False
         self._focus_lost = False
@@ -604,11 +694,91 @@ class AutoTyperApp:
             self.engine.pause()
 
     def resume_typing(self) -> None:
+        if self._refusal("resume") is not None:
+            return  # on Standby nothing continues typing
         self._focus_lost = False
         # Clicking Resume makes Auto Typer the active window. Count down first,
         # so typing goes back into the target instead of into Auto Typer itself.
         self.engine.resume(_RESUME_COUNTDOWN_S if system.foreground_is_ours() else 0)
         self._update_status()
+
+    # ------------------------------------------- master switch and kill switch
+
+    def _refusal(self, action: str, source: str = "desktop") -> str | None:
+        """Why *action* may not run now (``standby`` / ``rearm_at_pc``), or None."""
+        return _core.arming_check(action, self._armed.is_set(), self._kill_lock.is_set(), source)
+
+    def _kill(self) -> None:
+        """Kill switch: stop typing at once, release held keys, go to Standby.
+
+        Safe from any thread and never blocks (it runs inside the global hotkey
+        callback): the UI catches up through the event queue.
+        """
+        with self._arm_lock:
+            self._armed.clear()
+            self._kill_lock.set()
+            self._stop_requested = True
+            self.engine.kill()
+        self.remote.set_arming(False, True)
+        self._events.put((self._on_arming_changed, ("Kill switch: typing stopped. "
+                                                     "Auto Typer is on Standby.",)))
+
+    def _set_armed(self, on: bool, source: str = "desktop") -> str | None:
+        """Turn the master switch on or off. Returns the refusal code, if any.
+
+        Switching off also stops a session in progress: Standby means nothing
+        types. Only the desktop clears a kill (phone arming is refused then).
+        """
+        with self._arm_lock:
+            refusal = self._refusal("arm" if on else "disarm", source)
+            if refusal is not None:
+                return refusal
+            if on:
+                self._armed.set()
+                if source == "desktop":
+                    self._kill_lock.clear()
+            else:
+                self._armed.clear()
+                self.engine.stop()
+        self.remote.set_arming(self._armed.is_set(), self._kill_lock.is_set())
+        self._events.put((self._on_arming_changed, ("",)))
+        return None
+
+    def _on_arm_switch(self) -> None:
+        self._set_armed(bool(self.arm_switch.get()))
+
+    def _toggle_armed(self) -> None:
+        """Tray "Enabled": the desktop, so it also clears a kill."""
+        self._set_armed(not self._armed.is_set())
+
+    def _on_arming_changed(self, message: str) -> None:
+        """Tk side of an arm, disarm or kill: show it and save it."""
+        self.settings.armed = self._armed.is_set()
+        self.settings.kill_lock = self._kill_lock.is_set()
+        save_settings(self.settings)
+        if self.settings.armed and self._phase in ("killed", "standby"):
+            self._phase = "ready"
+        self._show_arming()
+        if self.tray is not None:
+            self.tray.update_menu()
+        if message:
+            self._notify(message)
+        self._update_status()
+
+    def _show_arming(self) -> None:
+        armed = self._armed.is_set()
+        self.arm_switch.select() if armed else self.arm_switch.deselect()
+        if armed:
+            self.arm_switch.configure(text="Enabled", text_color=MUTED)
+        elif self._kill_lock.is_set():
+            self.arm_switch.configure(text="Standby · killed", text_color=DANGER)
+        else:
+            self.arm_switch.configure(text="Standby", text_color=WARNING)
+
+    def _notify(self, message: str) -> None:
+        """Tell the user something happened, also when the window is hidden."""
+        if self.tray is not None and self.app.state() == "withdrawn":
+            self.tray.notify(message, "Auto Typer")
 
     def _toggle_mode(self, value: str) -> None:
         self.settings.dark_mode = value == "Dark"
@@ -636,7 +806,10 @@ class AutoTyperApp:
             )
 
     def _on_complete(self, elapsed: float, iterations: int) -> None:
-        self._phase = "stopped" if self._stop_requested else "done"
+        if self.engine.killed:
+            self._phase = "killed"
+        else:
+            self._phase = "stopped" if self._stop_requested else "done"
         self._runs = iterations
         if not self._stop_requested:
             self.progress_bar.set(1)
@@ -645,7 +818,19 @@ class AutoTyperApp:
     # --------------------------------------------------------- phone remote
 
     def _remote_command(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        """Called on a server thread: run the command on the Tk thread and wait."""
+        """Called on a server thread: run the command on the Tk thread and wait.
+
+        Kill and arm act here at once instead: they must not queue behind the
+        Tk thread (a modal dialog would hold them for the 5 s timeout).
+        """
+        if name == "kill":
+            self._kill()
+            return {"ok": True}
+        if name == "arm":
+            refusal = self._set_armed(bool(args.get("armed")), source="phone")
+            if refusal == "rearm_at_pc":
+                raise RemoteError(403, "after a kill, re-arm Auto Typer at the PC")
+            return {"ok": True}
         result: Future[dict[str, Any]] = Future()
 
         def run() -> None:
@@ -659,6 +844,8 @@ class AutoTyperApp:
 
     def _run_remote_command(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         running = self.engine.running
+        if name in ("start", "resume") and self._refusal(name, "phone") is not None:
+            raise RemoteError(423, "Auto Typer is on standby; switch it on first")
         if name == "start":
             if running:
                 raise RemoteError(409, "already typing")
@@ -777,6 +964,9 @@ class AutoTyperApp:
                 keep_running=lambda: self.settings.run_in_background,
                 on_toggle_keep_running=self._emit(self._toggle_background),
                 on_toggle_autostart=self._emit(self._toggle_autostart),
+                armed=self._armed.is_set,
+                on_toggle_armed=self._toggle_armed,
+                on_kill=self._kill,
             )
         except Exception:  # no system tray here: closing the window quits instead
             self.tray = None

@@ -1,0 +1,16 @@
+{
+  "speed_ms": 40,
+  "delay_ms": 0,
+  "caps_mode": "as_is",
+  "hotkey": [],
+  "dark_mode": true,
+  "loop_count": 1,
+  "human_jitter_pct": 0,
+  "start_countdown_s": 5,
+  "start_hotkey": ["f8"],
+  "pause_hotkey": [],
+  "stop_hotkey": [],
+  "run_in_background": true,
+  "paste_mode": true,
+  "focus_guard": true
+}

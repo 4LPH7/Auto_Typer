@@ -30,13 +30,22 @@ pub struct Settings {
     pub dark_mode: bool,
     pub loop_count: i64,
     pub human_jitter_pct: i64,
-    pub start_countdown_s: i64,
+    /// Wait before typing starts, in milliseconds (0–30 000), when enabled.
+    pub start_delay_ms: i64,
+    /// Off: typing starts the moment it is triggered.
+    pub start_delay_enabled: bool,
     pub start_hotkey: Vec<String>,
     pub pause_hotkey: Vec<String>,
     pub stop_hotkey: Vec<String>,
+    /// Kill switch hotkey; modifier sides are matched loosely by the listener.
+    pub kill_hotkey: Vec<String>,
     pub run_in_background: bool,
     pub paste_mode: bool,
     pub focus_guard: bool,
+    /// Master switch: off (Standby) disarms every trigger.
+    pub armed: bool,
+    /// Set by the kill switch; only the desktop may re-arm while it is set.
+    pub kill_lock: bool,
 }
 
 impl Default for Settings {
@@ -49,14 +58,35 @@ impl Default for Settings {
             dark_mode: true,
             loop_count: 1,
             human_jitter_pct: 0,
-            start_countdown_s: 3,
+            start_delay_ms: 3_000,
+            start_delay_enabled: true,
             start_hotkey: Vec::new(),
             pause_hotkey: Vec::new(),
             stop_hotkey: Vec::new(),
+            kill_hotkey: vec!["ctrl".into(), "alt".into(), "backspace".into()],
             run_in_background: true,
             paste_mode: false,
             focus_guard: true,
+            armed: true,
+            kill_lock: false,
         }
+    }
+}
+
+/// Settings files from 2.3.0 and earlier store the start delay as whole seconds
+/// in `start_countdown_s`; carry it over when `start_delay_ms` is missing.
+fn migrate(value: &mut serde_json::Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    if object.contains_key("start_delay_ms") {
+        return;
+    }
+    if let Some(seconds) = object.get("start_countdown_s").and_then(|v| v.as_i64()) {
+        object.insert(
+            "start_delay_ms".into(),
+            seconds.saturating_mul(1_000).into(),
+        );
     }
 }
 
@@ -68,16 +98,30 @@ impl Settings {
             delay_ms: self.delay_ms.clamp(0, 10_000),
             loop_count: self.loop_count.clamp(0, 10_000),
             human_jitter_pct: self.human_jitter_pct.clamp(0, 100),
-            start_countdown_s: self.start_countdown_s.clamp(0, 30),
+            start_delay_ms: self.start_delay_ms.clamp(0, 30_000),
             ..self.clone()
         }
     }
 
     /// Parse a JSON document; anything unreadable gives the defaults.
     pub fn from_json(text: &str) -> Settings {
-        serde_json::from_str::<Settings>(text)
+        serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|mut value| {
+                migrate(&mut value);
+                serde_json::from_value::<Settings>(value).ok()
+            })
             .map(|s| s.validated())
             .unwrap_or_default()
+    }
+
+    /// The start delay to apply, in milliseconds: 0 when the delay is switched off.
+    pub fn effective_start_delay_ms(&self) -> i64 {
+        if self.start_delay_enabled {
+            self.start_delay_ms.max(0)
+        } else {
+            0
+        }
     }
 
     pub fn to_json(&self) -> String {
@@ -162,11 +206,44 @@ mod tests {
             delay_ms: 99_999,
             loop_count: -1,
             human_jitter_pct: 500,
-            start_countdown_s: 100,
+            start_delay_ms: 100_000,
             ..Settings::default()
         }
         .validated();
         assert_eq!((s.speed_ms, s.delay_ms, s.loop_count), (0, 10_000, 0));
-        assert_eq!((s.human_jitter_pct, s.start_countdown_s), (100, 30));
+        assert_eq!((s.human_jitter_pct, s.start_delay_ms), (100, 30_000));
+    }
+
+    #[test]
+    fn old_countdown_seconds_become_the_start_delay() {
+        let s = Settings::from_json(r#"{"start_countdown_s": 5, "speed_ms": 40}"#);
+        assert_eq!((s.start_delay_ms, s.speed_ms), (5_000, 40));
+        assert!(s.start_delay_enabled);
+        // A file that already has the new field keeps it.
+        let s = Settings::from_json(r#"{"start_countdown_s": 5, "start_delay_ms": 1500}"#);
+        assert_eq!(s.start_delay_ms, 1_500);
+        // A 2.3.0 file without either gets the defaults for every new field.
+        let s = Settings::from_json(r#"{"speed_ms": 40}"#);
+        assert_eq!(s.start_delay_ms, 3_000);
+        assert!(s.armed && !s.kill_lock);
+        assert_eq!(s.kill_hotkey, vec!["ctrl", "alt", "backspace"]);
+    }
+
+    #[test]
+    fn disabled_delay_is_zero() {
+        let s = Settings {
+            start_delay_ms: 2_500,
+            start_delay_enabled: false,
+            ..Settings::default()
+        };
+        assert_eq!(s.effective_start_delay_ms(), 0);
+        assert_eq!(
+            Settings {
+                start_delay_enabled: true,
+                ..s
+            }
+            .effective_start_delay_ms(),
+            2_500
+        );
     }
 }

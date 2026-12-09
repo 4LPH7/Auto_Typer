@@ -96,8 +96,15 @@ class HotkeyManager:
 
     @staticmethod
     def format_names(names: list[str] | set[str]) -> str:
-        """Human-readable label, modifiers first: ``Ctrl+Alt+T``."""
-        ordered = sorted(names, key=lambda n: (not _is_modifier(n), n))
+        """Human-readable label, modifiers first in Windows order: ``Ctrl+Alt+T``."""
+        order = {"ctrl": 0, "shift": 1, "alt": 2, "cmd": 3}
+
+        def rank(name: str) -> tuple[int, str]:
+            if _is_modifier(name):
+                return order.get(_CANONICAL_MODIFIERS.get(name, name), 4), name
+            return 5, name
+
+        ordered = sorted(names, key=rank)
         parts = [_PRETTY_NAMES.get(n, n.capitalize()) for n in ordered]
         return "+".join(parts) if parts else "Not Set"
 

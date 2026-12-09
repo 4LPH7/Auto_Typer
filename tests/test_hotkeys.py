@@ -103,4 +103,6 @@ def test_capture_names_ctrl_letter_by_its_letter():
     assert fired == ["captured ['ctrl_l', 't']"]
     assert HotkeyManager.format_names(["t", "ctrl_l"]) == "Ctrl+T"
     assert HotkeyManager.format_names(["f8"]) == "F8"
+    assert HotkeyManager.format_names(["backspace", "alt", "ctrl"]) == "Ctrl+Alt+Backspace"
+    assert HotkeyManager.format_names(["shift_l", "alt_l", "ctrl_r", "s"]) == "Ctrl+Shift+Alt+S"
     assert HotkeyManager.format_names([]) == "Not Set"

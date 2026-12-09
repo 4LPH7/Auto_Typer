@@ -54,6 +54,7 @@ pub struct Control {
 struct Flags {
     stop: bool,
     pause: bool,
+    killed: bool,
 }
 
 impl Control {
@@ -69,10 +70,23 @@ impl Control {
         self.lock().pause
     }
 
+    pub fn killed(&self) -> bool {
+        self.lock().killed
+    }
+
     pub fn request_stop(&self) {
         let mut f = self.lock();
         f.stop = true;
         f.pause = true; // wakes a paused worker so it can observe the stop
+        self.wake.notify_all();
+    }
+
+    /// A stop that also records that the kill switch ended the session.
+    pub fn request_kill(&self) {
+        let mut f = self.lock();
+        f.stop = true;
+        f.pause = true;
+        f.killed = true;
         self.wake.notify_all();
     }
 
@@ -169,6 +183,9 @@ impl<H: Host> Engine<H> {
             if s.running {
                 return false;
             }
+            // Reset before marking the session running: a stop or kill that lands
+            // once `running` is visible must never be wiped by this reset.
+            self.inner.ctl.reset();
             s.running = true;
             s.iteration = 0;
             s.adopt = false;
@@ -176,7 +193,6 @@ impl<H: Host> Engine<H> {
             s.pasted_at = None;
             s.started_at = Some(Instant::now());
         }
-        self.inner.ctl.reset();
         let inner = Arc::clone(&self.inner);
         let text = text.to_string();
         let settings = settings.clone();
@@ -194,18 +210,23 @@ impl<H: Host> Engine<H> {
         self.inner.ctl.request_stop();
     }
 
+    /// Stop at once and record that the kill switch ended the session.
+    pub fn kill(&self) {
+        self.inner.ctl.request_kill();
+    }
+
     pub fn pause(&self) {
         self.inner.ctl.set_pause(true);
     }
 
-    /// Continue into whichever window is active after `countdown_s` seconds.
-    pub fn resume(&self, countdown_s: i64) {
+    /// Continue into whichever window is active after `countdown_ms` milliseconds.
+    pub fn resume(&self, countdown_ms: i64) {
         if self.inner.ctl.stopped() {
             return;
         }
         {
             let mut s = self.session();
-            s.resume_countdown = countdown_s;
+            s.resume_countdown = countdown_ms;
             s.adopt = true;
         }
         self.inner.ctl.set_pause(false);
@@ -213,6 +234,16 @@ impl<H: Host> Engine<H> {
 
     pub fn running(&self) -> bool {
         self.session().running
+    }
+
+    /// True once a stop or kill was requested for the current or last session.
+    pub fn stopped(&self) -> bool {
+        self.inner.ctl.stopped()
+    }
+
+    /// True when the kill switch ended the current or last session.
+    pub fn killed(&self) -> bool {
+        self.inner.ctl.killed()
     }
 
     pub fn paused(&self) -> bool {
@@ -356,7 +387,7 @@ impl<H: Host> Worker<'_, H> {
 
     /// Type the tokens once. Returns false if stopped.
     fn run_once(&mut self, tokens: &[Token], total: usize) -> bool {
-        self.countdown(self.settings.start_countdown_s);
+        self.countdown(self.settings.effective_start_delay_ms());
         if self.ctl().stopped() {
             return false;
         }
@@ -400,13 +431,19 @@ impl<H: Host> Worker<'_, H> {
         true
     }
 
-    fn countdown(&self, seconds: i64) {
-        for remaining in (1..=seconds).rev() {
+    /// Count down `ms` milliseconds, reporting whole seconds left (rounded up). A
+    /// fractional delay waits its fraction first: 1.5 s shows 2 for 0.5 s, then 1.
+    fn countdown(&self, ms: i64) {
+        let mut remaining = ms.max(0);
+        while remaining > 0 {
             if self.ctl().stopped() {
                 return;
             }
-            self.inner.host.on_countdown(remaining);
-            self.wait(1.0);
+            let shown = (remaining + 999) / 1_000;
+            self.inner.host.on_countdown(shown);
+            let step = remaining - (shown - 1) * 1_000;
+            self.wait(step as f64 / 1_000.0);
+            remaining -= step;
         }
     }
 
@@ -485,6 +522,7 @@ mod tests {
         waits: Mutex<Vec<f64>>,
         window: Mutex<String>,
         focus_lost: Mutex<u32>,
+        countdowns: Mutex<Vec<i64>>,
         /// Called after each typed chunk, to let a test move the focus.
         on_type: Mutex<Option<TypeHook>>,
         instant: bool,
@@ -511,6 +549,9 @@ mod tests {
         fn on_focus_lost(&self) {
             *self.focus_lost.lock().unwrap() += 1;
         }
+        fn on_countdown(&self, remaining: i64) {
+            self.countdowns.lock().unwrap().push(remaining);
+        }
         fn on_complete(&self, _elapsed: f64, _iterations: u64) {
             let _ = self.done.lock().unwrap().send(());
         }
@@ -531,6 +572,7 @@ mod tests {
             waits: Mutex::new(vec![]),
             window: Mutex::new("editor".into()),
             focus_lost: Mutex::new(0),
+            countdowns: Mutex::new(vec![]),
             on_type: Mutex::new(None),
             instant,
             done: Mutex::new(tx),
@@ -541,7 +583,7 @@ mod tests {
     fn quick() -> Settings {
         Settings {
             speed_ms: 0,
-            start_countdown_s: 0,
+            start_delay_ms: 0,
             ..Settings::default()
         }
     }
@@ -685,7 +727,7 @@ mod tests {
     fn stop_during_countdown_types_nothing() {
         let (rec, rx) = recorder(false);
         let settings = Settings {
-            start_countdown_s: 30,
+            start_delay_ms: 30_000,
             ..quick()
         };
         let engine = Engine::new(rec);
@@ -701,12 +743,81 @@ mod tests {
     fn second_start_while_running_is_refused() {
         let (rec, _rx) = recorder(false);
         let settings = Settings {
-            start_countdown_s: 30,
+            start_delay_ms: 30_000,
             ..quick()
         };
         let engine = Engine::new(rec);
         assert!(engine.start("x", &settings));
         assert!(!engine.start("y", &settings));
         engine.stop();
+    }
+
+    #[test]
+    fn fractional_start_delay_waits_its_fraction_first() {
+        let (rec, rx) = recorder(true);
+        let settings = Settings {
+            start_delay_ms: 1_500,
+            ..quick()
+        };
+        let inner = run("x", &settings, rec, &rx);
+        assert_eq!(*inner.host.countdowns.lock().unwrap(), vec![2, 1]);
+        assert_eq!(*inner.host.waits.lock().unwrap(), vec![0.5, 1.0]);
+    }
+
+    #[test]
+    fn disabled_start_delay_types_at_once() {
+        let (rec, rx) = recorder(true);
+        let settings = Settings {
+            start_delay_ms: 3_000,
+            start_delay_enabled: false,
+            ..quick()
+        };
+        let inner = run("x", &settings, rec, &rx);
+        assert!(inner.host.countdowns.lock().unwrap().is_empty());
+        assert!(inner.host.waits.lock().unwrap().is_empty());
+        assert_eq!(typed_text(&inner.host), "x");
+    }
+
+    #[test]
+    fn kill_during_a_sleep_ends_the_session_at_once() {
+        let (rec, rx) = recorder(false);
+        let engine = Engine::new(rec);
+        assert!(engine.start("a{Sleep 60000}b", &quick()));
+        thread::sleep(Duration::from_millis(50));
+        let killed_at = Instant::now();
+        engine.kill();
+        rx.recv_timeout(Duration::from_secs(2)).expect("killed");
+        assert!(killed_at.elapsed() < Duration::from_millis(500));
+        assert_eq!(typed_text(engine.host()), "a");
+        assert!(engine.killed() && engine.stopped() && !engine.running());
+    }
+
+    #[test]
+    fn kill_right_after_start_is_not_wiped() {
+        let (rec, rx) = recorder(false);
+        let settings = Settings {
+            start_delay_ms: 30_000,
+            ..quick()
+        };
+        let engine = Engine::new(rec);
+        assert!(engine.start("x", &settings));
+        engine.kill();
+        rx.recv_timeout(Duration::from_secs(2)).expect("killed");
+        assert!(engine.host().typed.lock().unwrap().is_empty());
+        assert!(engine.killed());
+    }
+
+    #[test]
+    fn a_new_session_clears_the_kill() {
+        let (rec, rx) = recorder(true);
+        let engine = Engine::new(rec);
+        assert!(engine.start("x", &quick()));
+        rx.recv_timeout(Duration::from_secs(2)).expect("first");
+        engine.kill();
+        assert!(engine.killed());
+        assert!(engine.start("y", &quick()));
+        rx.recv_timeout(Duration::from_secs(2)).expect("second");
+        assert!(!engine.killed());
+        assert_eq!(typed_text(engine.host()), "xy");
     }
 }

@@ -7,7 +7,7 @@ import pytest
 
 from auto_typer.config import Settings
 from auto_typer.keys import CapsMode
-from auto_typer.typer import PASTE_KEY, PASTE_SETTLE_S, TypingEngine
+from auto_typer.typer import PASTE_KEY, PASTE_SETTLE_S, PynputWriter, TypingEngine
 
 
 class FakeWriter:
@@ -44,7 +44,7 @@ def make_engine(writer=None, desktop: FakeDesktop | None = None, **callbacks) ->
 
 
 def quick(**changes) -> Settings:
-    return Settings(speed_ms=0, start_countdown_s=0, **changes)
+    return Settings(**{"speed_ms": 0, "start_delay_ms": 0, **changes})
 
 
 def run_engine(text: str, settings: Settings | None = None, writer=None, desktop=None):
@@ -159,7 +159,7 @@ class TestTyping:
         assert result["iterations"] == 3
 
     def test_jitter_varies_interval(self):
-        settings = Settings(speed_ms=100, start_countdown_s=0, human_jitter_pct=50)
+        settings = Settings(speed_ms=100, start_delay_ms=0, human_jitter_pct=50)
         intervals = []
 
         class Recorder(FakeWriter):
@@ -395,7 +395,7 @@ class TestControl:
         engine = make_engine(on_countdown=lambda remaining: countdowns.append(remaining))
         done = threading.Event()
         engine._on_complete = lambda e, i: done.set()
-        engine.start("x", Settings(speed_ms=0, start_countdown_s=2))
+        engine.start("x", Settings(speed_ms=0, start_delay_ms=2000))
         assert done.wait(10)
         assert countdowns == [2, 1]
 
@@ -404,10 +404,117 @@ class TestControl:
         engine = make_engine(lambda chunk, keys, interval: typed.append(chunk))
         done = threading.Event()
         engine._on_complete = lambda e, i: done.set()
-        engine.start("x", Settings(speed_ms=0, start_countdown_s=30))
+        engine.start("x", Settings(speed_ms=0, start_delay_ms=30_000))
         engine.stop()
         assert done.wait(5)
         assert typed == []
+
+
+class FakeController:
+    """Stands in for pynput's keyboard controller: records, sends nothing."""
+
+    def __init__(self, on_tap=None):
+        self.events: list[tuple[str, object]] = []
+        self.on_tap = on_tap
+
+    def tap(self, key):
+        self.events.append(("tap", key))
+        if self.on_tap:
+            self.on_tap(key)
+
+    def press(self, key):
+        self.events.append(("press", key))
+
+    def release(self, key):
+        self.events.append(("release", key))
+
+    def taps(self) -> int:
+        return sum(1 for kind, _ in self.events if kind == "tap")
+
+
+class TestStopAndKill:
+    def test_cancel_breaks_off_mid_chunk(self):
+        cancel = threading.Event()
+        controller = FakeController()
+        controller.on_tap = lambda key: cancel.set() if controller.taps() == 2 else None
+        PynputWriter(cancel, controller)("abcdefgh", ["enter"], 0)
+        assert controller.taps() == 2
+
+    def test_cancel_cuts_the_pause_between_keys_short(self):
+        cancel = threading.Event()
+        controller = FakeController()
+        threading.Timer(0.05, cancel.set).start()
+        started = time.monotonic()
+        PynputWriter(cancel, controller)("abc", [], 10.0)  # 10 s per key
+        assert time.monotonic() - started < 1.0
+        assert controller.taps() == 1
+
+    def test_combo_releases_exactly_the_modifiers_it_pressed(self):
+        from pynput.keyboard import Key, KeyCode
+
+        controller = FakeController()
+        PynputWriter(threading.Event(), controller)("", ["ctrl+shift+s"], 0)
+        assert controller.events == [
+            ("press", Key.ctrl), ("press", Key.shift), ("tap", KeyCode.from_char("s")),
+            ("release", Key.shift), ("release", Key.ctrl),
+        ]
+
+    def test_release_held_is_idempotent(self):
+        from pynput.keyboard import Key
+
+        controller = FakeController()
+        writer = PynputWriter(threading.Event(), controller)
+        writer._held = [Key.ctrl]
+        writer.release_held()
+        writer.release_held()  # a second caller (writer finally + kill fallback) releases nothing
+        assert controller.events == [("release", Key.ctrl)]
+
+    def _slow_engine(self):
+        engine = TypingEngine(clipboard=lambda text: None, foreground=lambda: None)
+        controller = FakeController()
+        engine._writer._controller = controller  # the default PynputWriter, without real keys
+        done = threading.Event()
+        engine._on_complete = lambda e, i: done.set()
+        return engine, controller, done
+
+    def test_stop_lands_within_a_keystroke_even_at_the_slowest_speed(self):
+        # Regression: stop waited for the whole 8-key chunk (up to ~160 s).
+        engine, controller, done = self._slow_engine()
+        assert engine.start("abcdefgh", quick(speed_ms=10_000))
+        assert wait_for(lambda: controller.taps() >= 1)
+        stopped_at = time.monotonic()
+        engine.stop()
+        assert done.wait(2)
+        assert time.monotonic() - stopped_at < 0.5
+        assert controller.taps() == 1
+        assert not engine.killed
+
+    def test_kill_returns_at_once_and_ends_the_session(self):
+        engine, controller, done = self._slow_engine()
+        assert engine.start("abcdefgh", quick(speed_ms=10_000))
+        assert wait_for(lambda: controller.taps() >= 1)
+        called = time.perf_counter()
+        engine.kill()  # runs inside the global hotkey callback: must not block
+        assert time.perf_counter() - called < 0.05
+        assert done.wait(2)
+        assert engine.killed
+        assert controller.taps() == 1
+
+    def test_a_new_start_after_a_stop_types_again(self):
+        engine, controller, done = self._slow_engine()
+        engine.stop()  # a stale cancel must not swallow the next session
+        assert engine.start("ab", quick())
+        assert done.wait(2)
+        assert controller.taps() == 2
+
+    def test_start_delay_can_be_switched_off(self):
+        countdowns: list[int] = []
+        engine = make_engine(on_countdown=countdowns.append)
+        done = threading.Event()
+        engine._on_complete = lambda e, i: done.set()
+        engine.start("x", Settings(speed_ms=0, start_delay_ms=30_000, start_delay_enabled=False))
+        assert done.wait(2)
+        assert countdowns == []
 
 
 @pytest.mark.skipif(
