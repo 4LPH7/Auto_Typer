@@ -241,11 +241,19 @@ fn run_session<H: Host>(inner: &Inner<H>, text: &str, settings: &Settings) {
     let started = Instant::now();
     let tokens = tokenize(&apply_caps_mode(text, settings.caps_mode));
     let total = session_total(&tokens);
-    let loops = if settings.loop_count == 0 { u64::MAX } else { settings.loop_count as u64 };
+    let loops = if settings.loop_count == 0 {
+        u64::MAX
+    } else {
+        settings.loop_count as u64
+    };
 
     let mut worker = Worker { inner, settings };
     for iteration in 1..=loops {
-        inner.session.lock().unwrap_or_else(|e| e.into_inner()).iteration = iteration;
+        inner
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iteration = iteration;
         if !worker.run_once(&tokens, total) {
             break;
         }
@@ -258,14 +266,21 @@ fn run_session<H: Host>(inner: &Inner<H>, text: &str, settings: &Settings) {
         s.last_elapsed = elapsed;
         s.started_at = None;
         s.running = false;
-        completed = if inner.ctl.stopped() { s.iteration } else { loops };
+        completed = if inner.ctl.stopped() {
+            s.iteration
+        } else {
+            loops
+        };
     }
     inner.host.on_complete(elapsed, completed);
 }
 
 /// Keystrokes counted for progress: one per character, key or combo; pauses are free.
 fn session_total(tokens: &[Token]) -> usize {
-    tokens.iter().filter(|t| !matches!(t, Token::Pause(_))).count()
+    tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Pause(_)))
+        .count()
 }
 
 /// A chunk split into what to type, what to press, the pause, and its progress width.
@@ -277,7 +292,12 @@ struct Chunk {
 }
 
 fn materialize(tokens: &[Token]) -> Chunk {
-    let mut chunk = Chunk { text: String::new(), keys: Vec::new(), pause: 0.0, width: 0 };
+    let mut chunk = Chunk {
+        text: String::new(),
+        keys: Vec::new(),
+        pause: 0.0,
+        width: 0,
+    };
     for token in tokens {
         match token {
             Token::Char(c) => {
@@ -303,7 +323,8 @@ fn chunks(tokens: &[Token], paste: bool) -> Vec<&[Token]> {
     let mut start = 0;
     for (i, token) in tokens.iter().enumerate() {
         let len = i + 1 - start;
-        let ends = !matches!(token, Token::Char(_)) || len >= limit || (!paste && is_word_gap(token));
+        let ends =
+            !matches!(token, Token::Char(_)) || len >= limit || (!paste && is_word_gap(token));
         if ends {
             out.push(&tokens[start..=i]);
             start = i + 1;
@@ -359,7 +380,9 @@ impl<H: Host> Worker<'_, H> {
                 self.inner.host.type_chunk("", &keys, interval);
                 self.session().pasted_at = Some(Instant::now());
             } else if sends {
-                self.inner.host.type_chunk(&chunk.text, &chunk.keys, interval);
+                self.inner
+                    .host
+                    .type_chunk(&chunk.text, &chunk.keys, interval);
             }
             done += chunk.width;
             self.inner.host.on_progress(done, total);
@@ -419,12 +442,14 @@ impl<H: Host> Worker<'_, H> {
                 self.session().target = target;
                 return true;
             }
-            let focus_moved = {
-                let target = self.session().target.clone();
-                self.settings.focus_guard
-                    && target.is_some()
-                    && self.inner.host.foreground() != target
-            };
+            // Take the target out instead of cloning it under the lock: comparing or
+            // cloning a host window may call into the host runtime (Python's GIL), and
+            // no lock may be held across such a call. Only this thread writes `target`.
+            let target = self.session().target.take();
+            let focus_moved = self.settings.focus_guard
+                && target.is_some()
+                && self.inner.host.foreground() != target;
+            self.session().target = target;
             if focus_moved {
                 self.ctl().set_pause(true);
                 self.inner.host.on_focus_lost();
@@ -451,6 +476,8 @@ mod tests {
     use super::*;
     use std::sync::mpsc::{channel, Receiver, Sender};
 
+    type TypeHook = Box<dyn Fn(&Recorder) + Send>;
+
     /// Records everything; `instant` makes waits return at once and records them.
     struct Recorder {
         typed: Mutex<Vec<(String, Vec<String>)>>,
@@ -459,7 +486,7 @@ mod tests {
         window: Mutex<String>,
         focus_lost: Mutex<u32>,
         /// Called after each typed chunk, to let a test move the focus.
-        on_type: Mutex<Option<Box<dyn Fn(&Recorder) + Send>>>,
+        on_type: Mutex<Option<TypeHook>>,
         instant: bool,
         done: Mutex<Sender<()>>,
     }
@@ -467,7 +494,10 @@ mod tests {
     impl Host for Recorder {
         type Window = String;
         fn type_chunk(&self, chunk: &str, keys: &[String], _interval: f64) {
-            self.typed.lock().unwrap().push((chunk.into(), keys.to_vec()));
+            self.typed
+                .lock()
+                .unwrap()
+                .push((chunk.into(), keys.to_vec()));
             if let Some(f) = self.on_type.lock().unwrap().as_ref() {
                 f(self);
             }
@@ -509,18 +539,33 @@ mod tests {
     }
 
     fn quick() -> Settings {
-        Settings { speed_ms: 0, start_countdown_s: 0, ..Settings::default() }
+        Settings {
+            speed_ms: 0,
+            start_countdown_s: 0,
+            ..Settings::default()
+        }
     }
 
-    fn run(text: &str, settings: &Settings, rec: Recorder, rx: &Receiver<()>) -> Arc<Inner<Recorder>> {
+    fn run(
+        text: &str,
+        settings: &Settings,
+        rec: Recorder,
+        rx: &Receiver<()>,
+    ) -> Arc<Inner<Recorder>> {
         let engine = Engine::new(rec);
         assert!(engine.start(text, settings));
-        rx.recv_timeout(Duration::from_secs(10)).expect("session finished");
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("session finished");
         Arc::clone(&engine.inner)
     }
 
     fn typed_text(rec: &Recorder) -> String {
-        rec.typed.lock().unwrap().iter().map(|(c, _)| c.as_str()).collect()
+        rec.typed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(c, _)| c.as_str())
+            .collect()
     }
 
     #[test]
@@ -542,7 +587,10 @@ mod tests {
     #[test]
     fn word_pause_after_every_word() {
         let (rec, rx) = recorder(true);
-        let settings = Settings { delay_ms: 50, ..quick() };
+        let settings = Settings {
+            delay_ms: 50,
+            ..quick()
+        };
         let inner = run("hello big world{Enter}bye", &settings, rec, &rx);
         assert_eq!(*inner.host.waits.lock().unwrap(), vec![0.05, 0.05, 0.05]);
         assert_eq!(typed_text(&inner.host), "hello big worldbye");
@@ -559,7 +607,10 @@ mod tests {
     #[test]
     fn loop_count_repeats() {
         let (rec, rx) = recorder(true);
-        let settings = Settings { loop_count: 3, ..quick() };
+        let settings = Settings {
+            loop_count: 3,
+            ..quick()
+        };
         let inner = run("x", &settings, rec, &rx);
         assert_eq!(typed_text(&inner.host), "xxx");
     }
@@ -567,17 +618,29 @@ mod tests {
     #[test]
     fn paste_mode_pastes_whole_text_with_one_shortcut() {
         let (rec, rx) = recorder(true);
-        let settings = Settings { paste_mode: true, ..quick() };
+        let settings = Settings {
+            paste_mode: true,
+            ..quick()
+        };
         let inner = run("hello big world", &settings, rec, &rx);
-        assert_eq!(*inner.host.clipboard.lock().unwrap(), vec!["hello big world"]);
-        assert_eq!(*inner.host.typed.lock().unwrap(), vec![("".into(), vec![PASTE_KEY.into()])]);
+        assert_eq!(
+            *inner.host.clipboard.lock().unwrap(),
+            vec!["hello big world"]
+        );
+        assert_eq!(
+            *inner.host.typed.lock().unwrap(),
+            vec![("".into(), vec![PASTE_KEY.into()])]
+        );
         assert!(inner.host.waits.lock().unwrap().is_empty());
     }
 
     #[test]
     fn paste_settles_before_replacing_clipboard() {
         let (rec, rx) = recorder(true);
-        let settings = Settings { paste_mode: true, ..quick() };
+        let settings = Settings {
+            paste_mode: true,
+            ..quick()
+        };
         let inner = run("one{Tab}two", &settings, rec, &rx);
         let waits = inner.host.waits.lock().unwrap().clone();
         assert_eq!(waits.len(), 1);
@@ -610,7 +673,10 @@ mod tests {
         *rec.on_type.lock().unwrap() = Some(Box::new(|r: &Recorder| {
             *r.window.lock().unwrap() = "chat".into();
         }));
-        let settings = Settings { focus_guard: false, ..quick() };
+        let settings = Settings {
+            focus_guard: false,
+            ..quick()
+        };
         let inner = run("x".repeat(40).as_str(), &settings, rec, &rx);
         assert_eq!(*inner.host.focus_lost.lock().unwrap(), 0);
     }
@@ -618,7 +684,10 @@ mod tests {
     #[test]
     fn stop_during_countdown_types_nothing() {
         let (rec, rx) = recorder(false);
-        let settings = Settings { start_countdown_s: 30, ..quick() };
+        let settings = Settings {
+            start_countdown_s: 30,
+            ..quick()
+        };
         let engine = Engine::new(rec);
         assert!(engine.start("x", &settings));
         thread::sleep(Duration::from_millis(50));
@@ -631,7 +700,10 @@ mod tests {
     #[test]
     fn second_start_while_running_is_refused() {
         let (rec, _rx) = recorder(false);
-        let settings = Settings { start_countdown_s: 30, ..quick() };
+        let settings = Settings {
+            start_countdown_s: 30,
+            ..quick()
+        };
         let engine = Engine::new(rec);
         assert!(engine.start("x", &settings));
         assert!(!engine.start("y", &settings));

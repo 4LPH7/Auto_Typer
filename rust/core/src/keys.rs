@@ -81,7 +81,10 @@ pub enum Token {
     /// A named special key, canonical name such as `enter` or `f5`.
     Key(String),
     /// Modifiers held while pressing `key`, e.g. ctrl+shift+s.
-    Combo { modifiers: Vec<String>, key: String },
+    Combo {
+        modifiers: Vec<String>,
+        key: String,
+    },
     /// A wait in seconds; nothing is typed.
     Pause(f64),
 }
@@ -250,7 +253,10 @@ mod tests {
 
     #[test]
     fn plain_text_and_keys() {
-        assert_eq!(tokenize("a{Enter}b"), vec![Token::Char('a'), key("enter"), Token::Char('b')]);
+        assert_eq!(
+            tokenize("a{Enter}b"),
+            vec![Token::Char('a'), key("enter"), Token::Char('b')]
+        );
         assert_eq!(tokenize("{ENTER}{enter}"), vec![key("enter"), key("enter")]);
         assert_eq!(tokenize("{F5}"), vec![key("f5")]);
     }
@@ -259,19 +265,36 @@ mod tests {
     fn unknown_and_unmatched_braces_are_literal() {
         let literal: Vec<Token> = "{Nope}".chars().map(Token::Char).collect();
         assert_eq!(tokenize("{Nope}"), literal);
-        assert_eq!(tokenize("a{b"), vec![Token::Char('a'), Token::Char('{'), Token::Char('b')]);
-        assert_eq!(tokenize("{}"), "{}".chars().map(Token::Char).collect::<Vec<_>>());
+        assert_eq!(
+            tokenize("a{b"),
+            vec![Token::Char('a'), Token::Char('{'), Token::Char('b')]
+        );
+        assert_eq!(
+            tokenize("{}"),
+            "{}".chars().map(Token::Char).collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn plain_brace_before_a_real_marker_still_matches() {
-        assert_eq!(tokenize("a{b{Enter}"), vec![Token::Char('a'), Token::Char('{'), Token::Char('b'), key("enter")]);
+        assert_eq!(
+            tokenize("a{b{Enter}"),
+            vec![
+                Token::Char('a'),
+                Token::Char('{'),
+                Token::Char('b'),
+                key("enter")
+            ]
+        );
     }
 
     #[test]
     fn combos_normalize_aliases_and_dedupe() {
         assert_eq!(tokenize("{Ctrl+A}"), vec![combo(&["ctrl"], "a")]);
-        assert_eq!(tokenize("{Shift+Ctrl+S}"), vec![combo(&["shift", "ctrl"], "s")]);
+        assert_eq!(
+            tokenize("{Shift+Ctrl+S}"),
+            vec![combo(&["shift", "ctrl"], "s")]
+        );
         assert_eq!(tokenize("{Control + c}"), vec![combo(&["ctrl"], "c")]);
         assert_eq!(tokenize("{Windows+d}"), vec![combo(&["win"], "d")]);
         assert_eq!(tokenize("{Ctrl+Ctrl+a}"), vec![combo(&["ctrl"], "a")]);
@@ -290,7 +313,10 @@ mod tests {
         assert_eq!(tokenize("{Sleep 500}"), vec![Token::Pause(0.5)]);
         assert_eq!(tokenize("{delay 250}"), vec![Token::Pause(0.25)]);
         assert_eq!(tokenize("{Sleep 999999}"), vec![Token::Pause(60.0)]);
-        assert_eq!(tokenize("{Sleep}"), "{Sleep}".chars().map(Token::Char).collect::<Vec<_>>());
+        assert_eq!(
+            tokenize("{Sleep}"),
+            "{Sleep}".chars().map(Token::Char).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -312,11 +338,25 @@ mod tests {
     #[test]
     fn caps_modes() {
         assert_eq!(apply_caps_mode("HeLLo", CapsMode::Lowercase), "hello");
-        assert_eq!(apply_caps_mode("hello WORLD. more TEXT!", CapsMode::SentenceCase), "Hello WORLD. More TEXT!");
-        assert_eq!(apply_caps_mode("first\nsecond?third!fourth", CapsMode::SentenceCase), "First\nSecond?Third!Fourth");
         assert_eq!(
-            tokenize(&apply_caps_mode("a{Enter}{Ctrl+s}{Sleep 10}", CapsMode::Uppercase)),
-            vec![Token::Char('A'), key("enter"), combo(&["ctrl"], "s"), Token::Pause(0.01)]
+            apply_caps_mode("hello WORLD. more TEXT!", CapsMode::SentenceCase),
+            "Hello WORLD. More TEXT!"
+        );
+        assert_eq!(
+            apply_caps_mode("first\nsecond?third!fourth", CapsMode::SentenceCase),
+            "First\nSecond?Third!Fourth"
+        );
+        assert_eq!(
+            tokenize(&apply_caps_mode(
+                "a{Enter}{Ctrl+s}{Sleep 10}",
+                CapsMode::Uppercase
+            )),
+            vec![
+                Token::Char('A'),
+                key("enter"),
+                combo(&["ctrl"], "s"),
+                Token::Pause(0.01)
+            ]
         );
     }
 }

@@ -44,8 +44,24 @@ def _key_name(key: Any) -> str | None:
     return getattr(key, "name", None)
 
 
+# Left, right and generic variants of a modifier match each other: pynput on
+# Windows reports the physical side (ctrl_l), while defaults and older saved
+# hotkeys may name either form.
+_CANONICAL_MODIFIERS = {
+    "ctrl_l": "ctrl", "ctrl_r": "ctrl",
+    "alt_l": "alt", "alt_r": "alt", "alt_gr": "alt",
+    "shift_l": "shift", "shift_r": "shift",
+    "cmd_l": "cmd", "cmd_r": "cmd", "win": "cmd",
+}
+
+
 def _is_modifier(name: str | None) -> bool:
     return name in _MODIFIER_NAMES
+
+
+def canonical(names: set[str] | frozenset[str] | list[str]) -> frozenset[str]:
+    """The key names of a combination with modifier sides folded together."""
+    return frozenset(_CANONICAL_MODIFIERS.get(n, n) for n in names)
 
 
 class HotkeyManager:
@@ -55,11 +71,12 @@ class HotkeyManager:
         self,
         *,
         on_trigger: Callable[[], None],
-        on_stop: Callable[[], None],
         on_captured: Callable[[list[str]], None],
+        on_stop: Callable[[], None] | None = None,
     ) -> None:
-        """``on_captured`` receives the canonical key names of the pressed
-        combination when a capture completes."""
+        """``on_captured`` receives the key names of the pressed combination
+        when a capture completes. ``on_stop`` fires on Esc; give it to one
+        manager only, or Esc stops once per manager."""
         self._on_trigger = on_trigger
         self._on_stop = on_stop
         self._on_captured = on_captured
@@ -117,7 +134,7 @@ class HotkeyManager:
                     fire_captured = sorted(self._pressed)
                     self._hotkey = frozenset(fire_captured)
                     self._capturing = False
-            elif not repeat and self._hotkey and self._pressed == set(self._hotkey):
+            elif not repeat and self._hotkey and canonical(self._pressed) == canonical(self._hotkey):
                 fire_trigger = True
 
         if fire_captured is not None:
@@ -143,5 +160,5 @@ class HotkeyManager:
 
         if fire_captured is not None:
             self._on_captured(fire_captured)
-        if name == "esc":
+        if name == "esc" and self._on_stop is not None:
             self._on_stop()

@@ -24,7 +24,9 @@ impl RemoteHost for Host {
 
 fn request(port: u16, method: &str, path: &str, auth: Option<&str>) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    let auth_line = auth.map(|a| format!("Authorization: {a}\r\n")).unwrap_or_default();
+    let auth_line = auth
+        .map(|a| format!("Authorization: {a}\r\n"))
+        .unwrap_or_default();
     let raw = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n{auth_line}Connection: close\r\n\r\n"
     );
@@ -52,7 +54,9 @@ fn status_requires_the_pairing_code_over_http() {
     let auth = format!("Bearer {}", server.code());
     let (status, reply) = request(port, "GET", "/api/status", Some(&auth));
     assert_eq!(status, 200);
-    assert!(reply.ends_with(r#"{"phase":"ready","version":1}"#) || reply.contains(r#""phase":"ready""#));
+    assert!(
+        reply.ends_with(r#"{"phase":"ready","version":1}"#) || reply.contains(r#""phase":"ready""#)
+    );
 
     server.stop();
     assert!(!server.running());

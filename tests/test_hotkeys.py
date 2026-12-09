@@ -65,6 +65,36 @@ def test_ctrl_letter_matches_by_virtual_key():
     assert fired == ["trigger"]
 
 
+def test_generic_modifier_names_match_either_side():
+    # pynput on Windows reports the physical side (ctrl_l, alt_l); the default
+    # kill hotkey names the generic modifiers.
+    manager, fired = make_manager(["ctrl", "alt", "backspace"])
+    manager._on_press(Key.ctrl_l, False)
+    manager._on_press(Key.alt_l, False)
+    manager._on_press(Key.backspace, False)
+    assert fired == ["trigger"]
+
+
+def test_saved_side_names_match_the_other_side():
+    manager, fired = make_manager(["ctrl_l", "t"])
+    manager._on_press(Key.ctrl_r, False)
+    manager._on_press(KeyCode(vk=0x54, char=""), False)
+    assert fired == ["trigger"]
+
+
+def test_esc_stops_only_where_asked():
+    fired: list[str] = []
+    silent = HotkeyManager(on_trigger=lambda: None, on_captured=lambda names: None)
+    silent.set_hotkey(["f9"])
+    tap(silent, Key.esc, injected=False)  # no on_stop: Esc is someone else's job
+    stopping = HotkeyManager(
+        on_trigger=lambda: None, on_captured=lambda names: None,
+        on_stop=lambda: fired.append("stop"),
+    )
+    tap(stopping, Key.esc, injected=False)
+    assert fired == ["stop"]
+
+
 def test_capture_names_ctrl_letter_by_its_letter():
     manager, fired = make_manager([])
     manager.begin_capture()

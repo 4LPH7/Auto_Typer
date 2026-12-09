@@ -136,14 +136,23 @@ mod tests {
 
     #[test]
     fn missing_or_corrupt_gives_defaults() {
-        assert_eq!(load_settings(Some(Path::new("no/such/file.json"))), Settings::default());
+        assert_eq!(
+            load_settings(Some(Path::new("no/such/file.json"))),
+            Settings::default()
+        );
         assert_eq!(Settings::from_json("{not json"), Settings::default());
     }
 
     #[test]
     fn unknown_fields_ignored_and_bad_types_rejected() {
-        assert_eq!(Settings::from_json(r#"{"speed_ms":5,"future":1}"#).speed_ms, 5);
-        assert_eq!(Settings::from_json(r#"{"speed_ms":"fast"}"#), Settings::default());
+        assert_eq!(
+            Settings::from_json(r#"{"speed_ms":5,"future":1}"#).speed_ms,
+            5
+        );
+        assert_eq!(
+            Settings::from_json(r#"{"speed_ms":"fast"}"#),
+            Settings::default()
+        );
     }
 
     #[test]

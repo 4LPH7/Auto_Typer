@@ -7,6 +7,7 @@ drains, so Tk is never touched off-thread.
 
 from __future__ import annotations
 
+import os
 import queue
 import sys
 import time
@@ -109,15 +110,14 @@ class AutoTyperApp:
             on_captured=self._emit(self._on_hotkey_captured),
         )
         self.hotkeys.set_hotkey(self.settings.start_hotkey)
+        # Only the first manager handles Esc, so one press stops once.
         self.pause_hotkeys = HotkeyManager(
             on_trigger=self._emit(self.toggle_pause),
-            on_stop=self._emit(self.stop_typing),
             on_captured=self._emit(self._on_hotkey_captured),
         )
         self.pause_hotkeys.set_hotkey(self.settings.pause_hotkey)
         self.stop_hotkeys = HotkeyManager(
             on_trigger=self._emit(self.stop_typing),
-            on_stop=self._emit(self.stop_typing),
             on_captured=self._emit(self._on_hotkey_captured),
         )
         self.stop_hotkeys.set_hotkey(self.settings.stop_hotkey)
@@ -536,6 +536,7 @@ class AutoTyperApp:
         self._hotkey_managers[kind].set_hotkey(names)
         self.current_hotkey_type = None
         self._show_hotkey(kind)
+        save_settings(self.settings)  # now, not only at quit: a killed process loses it
 
     def _on_caps_mode_changed(self, value: str) -> None:
         self.caps_mode = next(mode for mode, label in _CASE_LABELS.items() if label == value)
@@ -841,9 +842,28 @@ class AutoTyperApp:
         self.app.mainloop()
 
 
+def _self_check() -> int:
+    """Packaging check for CI: the bundled Rust core loads and answers."""
+    from . import _core
+
+    return 0 if len(_core.tokenize("a{Enter}")) == 2 else 1
+
+
 def main(argv: list[str] | None = None) -> None:
-    """Start Auto Typer. ``--hidden`` begins in the tray (used by autostart)."""
+    """Start Auto Typer. ``--hidden`` begins in the tray (used by autostart).
+
+    ``--self-check`` exits 0 if the bundled core works, 1 otherwise, without
+    opening a window. It runs before the single-instance claim, so a running
+    copy can't turn it into a false pass, and exits through ``os._exit`` so a
+    failure never shows the windowed exe's traceback dialog.
+    """
     args = sys.argv[1:] if argv is None else argv
+    if "--self-check" in args:
+        try:
+            code = _self_check()
+        except Exception:  # any failure is the answer; there is no console to report to
+            code = 1
+        os._exit(code)
     instance = SingleInstance.claim()
     if instance is None:
         return  # Auto Typer is already running; it was asked to show its window

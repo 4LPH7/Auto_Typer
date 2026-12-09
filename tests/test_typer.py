@@ -372,6 +372,24 @@ class TestControl:
             gate.set()
             engine.stop()
 
+    def test_polling_the_engine_never_deadlocks_with_the_focus_guard(self):
+        # Regression: the worker cloned the target window (taking the GIL) while
+        # holding the session lock, and the Tk thread read engine.running (taking
+        # the session lock) while holding the GIL. Poll hard while the guard runs.
+        window = object()  # a real Python object, so the guard compares and clones it
+        engine = TypingEngine(
+            lambda chunk, keys, interval: time.sleep(0.0005),
+            clipboard=lambda text: None,
+            foreground=lambda: window,
+        )
+        done = threading.Event()
+        engine._on_complete = lambda e, i: done.set()
+        assert engine.start("ab cd " * 300, quick())
+        deadline = time.monotonic() + 20
+        while not done.is_set() and time.monotonic() < deadline:
+            _ = engine.running, engine.elapsed, engine.paused
+        assert done.is_set(), "engine and poller deadlocked"
+
     def test_countdown_reports_each_second(self):
         countdowns: list[int] = []
         engine = make_engine(on_countdown=lambda remaining: countdowns.append(remaining))

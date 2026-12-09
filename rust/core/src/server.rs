@@ -67,7 +67,11 @@ impl<H: RemoteHost + 'static> RemoteServer<H> {
                 .spawn(move || serve(&server, &remote, &stop))
                 .map_err(|e| e.to_string())?
         };
-        self.worker = Some(Worker { stop, handle, port: bound });
+        self.worker = Some(Worker {
+            stop,
+            handle,
+            port: bound,
+        });
         Ok(())
     }
 
@@ -146,7 +150,8 @@ fn header(request: &Request, name: &str) -> Option<String> {
 
 fn respond(request: Request, status: u16, reply: &Value) {
     let data = reply.to_string();
-    let content_type = Header::from_bytes("Content-Type", "application/json").expect("static header");
+    let content_type =
+        Header::from_bytes("Content-Type", "application/json").expect("static header");
     let response = Response::from_string(data)
         .with_status_code(status)
         .with_header(content_type);

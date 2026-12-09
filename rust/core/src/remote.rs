@@ -36,7 +36,10 @@ pub struct RemoteError {
 
 impl RemoteError {
     pub fn new(status: u16, message: impl Into<String>) -> Self {
-        RemoteError { status, message: message.into() }
+        RemoteError {
+            status,
+            message: message.into(),
+        }
     }
 }
 
@@ -91,7 +94,9 @@ fn is_falsy(v: &Value) -> bool {
 /// Validate a start payload. Returns the text and the merged, clamped settings.
 pub fn parse_start(payload: &Value, current: &Settings) -> Result<(String, Settings), RemoteError> {
     let bad = |msg: &str| RemoteError::new(400, msg);
-    let object = payload.as_object().ok_or_else(|| bad("body must be a JSON object"))?;
+    let object = payload
+        .as_object()
+        .ok_or_else(|| bad("body must be a JSON object"))?;
     let text = match object.get("text") {
         Some(Value::String(t)) if !t.trim().is_empty() => t.clone(),
         _ => return Err(bad("text must be a non-empty string")),
@@ -100,7 +105,9 @@ pub fn parse_start(payload: &Value, current: &Settings) -> Result<(String, Setti
     let raw: &Map<String, Value> = match object.get("settings") {
         None => &empty,
         Some(v) if is_falsy(v) => &empty,
-        Some(v) => v.as_object().ok_or_else(|| bad("settings must be an object"))?,
+        Some(v) => v
+            .as_object()
+            .ok_or_else(|| bad("settings must be an object"))?,
     };
 
     let mut next = current.clone();
@@ -115,7 +122,9 @@ pub fn parse_start(payload: &Value, current: &Settings) -> Result<(String, Setti
     }
     for name in BOOL_SETTINGS {
         let Some(value) = raw.get(name) else { continue };
-        let flag = value.as_bool().ok_or_else(|| bad(&format!("{name} must be true or false")))?;
+        let flag = value
+            .as_bool()
+            .ok_or_else(|| bad(&format!("{name} must be true or false")))?;
         set_bool(&mut next, name, flag);
     }
     if let Some(value) = raw.get("caps_mode") {
@@ -166,7 +175,10 @@ impl<H: RemoteHost> Remote<H> {
     /// Install a new pairing code and forget lockouts, the last start id and last-seen time.
     pub fn reset(&self, code: String) {
         *self.code.lock().unwrap_or_else(|e| e.into_inner()) = code;
-        self.failures.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *self.last_start_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.last_seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -211,7 +223,10 @@ impl<H: RemoteHost> Remote<H> {
         body: &[u8],
     ) -> Result<Value, RemoteError> {
         if !is_local_address(client_ip) {
-            return Err(RemoteError::new(403, "only devices on your local network can connect"));
+            return Err(RemoteError::new(
+                403,
+                "only devices on your local network can connect",
+            ));
         }
         self.authorize(client_ip, authorization)?;
 
@@ -241,7 +256,12 @@ impl<H: RemoteHost> Remote<H> {
     fn start(&self, payload: &Value) -> Result<Value, RemoteError> {
         let request_id = payload.get("request_id").filter(|v| !v.is_null()).cloned();
         if let Some(id) = &request_id {
-            if self.last_start_id.lock().map(|last| last.as_ref() == Some(id)).unwrap_or(false) {
+            if self
+                .last_start_id
+                .lock()
+                .map(|last| last.as_ref() == Some(id))
+                .unwrap_or(false)
+            {
                 return Ok(json!({ "ok": true, "duplicate": true }));
             }
         }
@@ -259,16 +279,31 @@ impl<H: RemoteHost> Remote<H> {
         let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         let recent: Vec<Instant> = failures
             .get(client_ip)
-            .map(|times| times.iter().copied().filter(|t| now.duration_since(*t) < FAILURE_WINDOW).collect())
+            .map(|times| {
+                times
+                    .iter()
+                    .copied()
+                    .filter(|t| now.duration_since(*t) < FAILURE_WINDOW)
+                    .collect()
+            })
             .unwrap_or_default();
         if recent.len() >= MAX_FAILURES {
             failures.insert(client_ip.to_string(), recent);
-            return Err(RemoteError::new(429, "too many wrong codes, try again in a minute"));
+            return Err(RemoteError::new(
+                429,
+                "too many wrong codes, try again in a minute",
+            ));
         }
         let raw = authorization.unwrap_or("");
-        let supplied = raw.strip_prefix("Bearer ").unwrap_or(raw).trim().to_uppercase();
+        let supplied = raw
+            .strip_prefix("Bearer ")
+            .unwrap_or(raw)
+            .trim()
+            .to_uppercase();
         let mut recent = recent;
-        if !constant_time_eq(supplied.as_bytes(), self.code().as_bytes()) {
+        let code = self.code();
+        // Before the first start() there is no code; "" must never authorize.
+        if code.is_empty() || !constant_time_eq(supplied.as_bytes(), code.as_bytes()) {
             recent.push(now);
             failures.insert(client_ip.to_string(), recent);
             return Err(RemoteError::new(401, "wrong pairing code"));
@@ -319,7 +354,12 @@ mod tests {
     const LAN: &str = "192.168.1.20";
 
     fn remote() -> Remote<Fake> {
-        Remote::new(Fake { calls: StdMutex::new(vec![]) }, CODE.into())
+        Remote::new(
+            Fake {
+                calls: StdMutex::new(vec![]),
+            },
+            CODE.into(),
+        )
     }
 
     fn auth() -> Option<&'static str> {
@@ -331,10 +371,29 @@ mod tests {
     }
 
     #[test]
+    fn empty_code_never_authorizes() {
+        let r = Remote::new(
+            Fake {
+                calls: StdMutex::new(vec![]),
+            },
+            String::new(),
+        );
+        assert_eq!(r.handle("GET", "/api/status", LAN, None, b"").0, 401);
+        assert_eq!(
+            r.handle("GET", "/api/status", LAN, Some("Bearer "), b"").0,
+            401
+        );
+    }
+
+    #[test]
     fn status_needs_the_pairing_code() {
         let r = remote();
         assert_eq!(r.handle("GET", "/api/status", LAN, None, b"").0, 401);
-        assert_eq!(r.handle("GET", "/api/status", LAN, Some("Bearer WRONGCOD"), b"").0, 401);
+        assert_eq!(
+            r.handle("GET", "/api/status", LAN, Some("Bearer WRONGCOD"), b"")
+                .0,
+            401
+        );
         assert_eq!(
             r.handle("GET", "/api/status", LAN, Some("Bearer k7q2m9xd"), b""),
             (200, json!({"version": 1, "phase": "ready"}))
@@ -353,7 +412,10 @@ mod tests {
     #[test]
     fn only_local_addresses_connect() {
         let r = remote();
-        assert_eq!(r.handle("GET", "/api/status", "8.8.8.8", auth(), b"").0, 403);
+        assert_eq!(
+            r.handle("GET", "/api/status", "8.8.8.8", auth(), b"").0,
+            403
+        );
         assert!(is_local_address("127.0.0.1"));
         assert!(is_local_address("10.1.2.3"));
         assert!(is_local_address("fd00::1"));
@@ -380,7 +442,10 @@ mod tests {
         let r = remote();
         let body = r#"{"request_id":"r1","text":"hello"}"#;
         post(&r, "/api/start", body);
-        assert_eq!(post(&r, "/api/start", body), (200, json!({"ok": true, "duplicate": true})));
+        assert_eq!(
+            post(&r, "/api/start", body),
+            (200, json!({"ok": true, "duplicate": true}))
+        );
         assert_eq!(r.host().calls.lock().unwrap().len(), 1);
     }
 
