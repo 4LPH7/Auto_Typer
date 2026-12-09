@@ -44,6 +44,7 @@ class Settings:
     # from the settings form or the phone's settings (see AutoTyperApp._arm/_kill).
     armed: bool = True
     kill_lock: bool = False
+    clipboard_mode: bool = False  # load newly copied text into the text box
 
     # Every field must also exist in rust/core/src/config.rs: the Rust side reads,
     # validates and saves settings, and drops fields it doesn't know.

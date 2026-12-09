@@ -20,6 +20,21 @@ def test_clipboard_round_trip_keeps_unicode():
 
 
 @windows_only
+def test_private_copies_are_marked_and_change_the_sequence():
+    before = system.read_text()
+    try:
+        system.copy_text("ordinary")
+        assert not system.clipboard_is_private()
+        seq = system.clipboard_sequence()
+        system.copy_text("secret", private=True)
+        assert system.clipboard_sequence() != seq
+        assert system.clipboard_is_private()
+        assert system.read_text() == "secret"
+    finally:
+        system.copy_text(before)
+
+
+@windows_only
 def test_foreground_window_is_a_handle():
     assert isinstance(system.foreground_window(), int | None)
 

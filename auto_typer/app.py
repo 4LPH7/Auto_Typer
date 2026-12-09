@@ -26,6 +26,7 @@ import segno
 
 from . import _core, system
 from .background import SingleInstance, start_tray, write_icon
+from .clipboard import ClipboardFilter, ClipboardWatcher
 from .config import Settings, load_settings, save_settings, settings_path
 from .hotkeys import HotkeyManager, canonical
 from .keys import CapsMode, is_word_gap, keystrokes, pause_seconds, tokenize
@@ -37,6 +38,9 @@ _GAP = 16  # space between sections
 _RESUME_COUNTDOWN_S = 3  # time to click back into the target after Resume
 # A kill hotkey must include one of these, so ordinary typing never trips it.
 _KILL_SAFE_KEYS = frozenset({"ctrl", "alt", "cmd", *(f"f{i}" for i in range(1, 25))})
+_TOAST_MS = 2500  # how long an in-window notice stays
+_TOAST_LIFT = 92  # px above the window's bottom edge, clear of the action bar
+_TRAY_TOAST_GAP_S = 3.0  # at most one tray notification this often
 
 # Colour tokens as (light, dark) pairs. Surfaces are told apart by a step in
 # lightness alone (no borders, no shadows). The one hue marks live data only:
@@ -117,8 +121,17 @@ class AutoTyperApp:
         if self.settings.kill_lock:
             self._kill_lock.set()
         self._arm_lock = threading.Lock()
+        # Clipboard Mode: the watcher reports copies, the filter keeps our own
+        # writes (paste mode, phone) and repeats from bouncing back into the box.
+        self.clipboard_filter = ClipboardFilter()
+        self.clipboard_watcher = ClipboardWatcher(self._emit(self._on_copied))
+        self._pending_clip: str | None = None  # copied mid-session, loaded when it ends
+        self._toast_label: ctk.CTkLabel | None = None
+        self._toast_timer: str | None = None
+        self._tray_toast_at = 0.0
 
         self.engine = TypingEngine(
+            clipboard=self._paste_to_clipboard,
             on_countdown=self._emit(self._on_countdown),
             on_progress=self._emit(self._on_progress),
             on_complete=self._emit(self._on_complete),
@@ -330,6 +343,9 @@ class AutoTyperApp:
         delay_cell.grid(row=4, column=1, columnspan=3, sticky="sew", padx=6, pady=(6, 12))
         self.start_delay_switch = self._switch(delay_cell, "Count down before typing")
         self.start_delay_switch.pack(side="left")
+        self.clipboard_switch = self._switch(delay_cell, "Load copied text")
+        self.clipboard_switch.configure(command=self._toggle_clipboard_mode)
+        self.clipboard_switch.pack(side="left", padx=(16, 0))
 
     def _switch(self, parent: Any, text: str) -> ctk.CTkSwitch:
         return ctk.CTkSwitch(
@@ -456,6 +472,12 @@ class AutoTyperApp:
 
     def _apply_settings_to_ui(self) -> None:
         self._set_fields(self.settings)
+        # Clipboard Mode is the desktop's own choice: not in _set_fields, which
+        # also shows the phone's settings.
+        if self.settings.clipboard_mode:
+            self.clipboard_switch.select()
+        else:
+            self.clipboard_switch.deselect()
         for kind in self.hotkey_buttons:
             self._show_hotkey(kind)
         self._update_estimate()
@@ -806,7 +828,8 @@ class AutoTyperApp:
         if self.tray is not None:
             self.tray.update_menu()
         if message:
-            self._notify(message)
+            self._toast(message)
+        self._sync_clipboard_watcher()
         self._update_status()
 
     def _show_arming(self) -> None:
@@ -819,10 +842,78 @@ class AutoTyperApp:
         else:
             self.arm_switch.configure(text="Standby", text_color=WARNING)
 
-    def _notify(self, message: str) -> None:
-        """Tell the user something happened, also when the window is hidden."""
-        if self.tray is not None and self.app.state() == "withdrawn":
-            self.tray.notify(message, "Auto Typer")
+    def _toast(self, message: str) -> None:
+        """A short, non-blocking notice: over the window while it's visible, a
+        tray notification while it's hidden. Repeats replace each other."""
+        if self.app.state() == "withdrawn":
+            now = time.monotonic()
+            if self.tray is not None and now - self._tray_toast_at >= _TRAY_TOAST_GAP_S:
+                self._tray_toast_at = now
+                self.tray.notify(message, "Auto Typer")
+            return
+        if self._toast_label is None:
+            self._toast_label = ctk.CTkLabel(
+                self.app, text="", font=self.font_small, corner_radius=14, height=30,
+                fg_color=PRIMARY, text_color=ON_PRIMARY, padx=14,
+            )
+        self._toast_label.configure(text=message)
+        self._toast_label.place(relx=0.5, rely=1.0, y=-_TOAST_LIFT, anchor="s")
+        self._toast_label.lift()
+        if self._toast_timer is not None:
+            self.app.after_cancel(self._toast_timer)
+        self._toast_timer = self.app.after(_TOAST_MS, self._hide_toast)
+
+    def _hide_toast(self) -> None:
+        self._toast_timer = None
+        if self._toast_label is not None:
+            self._toast_label.place_forget()
+
+    # ------------------------------------------------------- clipboard mode
+
+    def _paste_to_clipboard(self, text: str) -> None:
+        """Paste mode's clipboard write (engine thread): marked private and
+        noted as our own first, so Clipboard Mode never loads it back."""
+        self.clipboard_filter.note_own_write(text)
+        system.copy_text(text, private=True)
+
+    def _toggle_clipboard_mode(self) -> None:
+        self.settings.clipboard_mode = not self.settings.clipboard_mode
+        if self.settings.clipboard_mode:
+            self.clipboard_switch.select()
+        else:
+            self.clipboard_switch.deselect()
+        save_settings(self.settings)
+        if self.tray is not None:
+            self.tray.update_menu()
+        self._sync_clipboard_watcher()
+
+    def _sync_clipboard_watcher(self) -> None:
+        """Watch the clipboard only while Clipboard Mode is on and Auto Typer is armed."""
+        if self.settings.clipboard_mode and self._armed.is_set():
+            self.clipboard_watcher.start()
+        else:
+            self.clipboard_watcher.stop()
+            self._pending_clip = None
+
+    def _on_copied(self, text: str) -> None:
+        """Tk thread: something new was copied."""
+        if not self.settings.clipboard_mode or self._refusal("capture") is not None:
+            return
+        current = self.text_input.get("1.0", "end")
+        verdict = self.clipboard_filter.verdict(text, current=current)
+        if verdict == "too_long":
+            self._toast("Copied text is over 256 KB, too long for Clipboard Mode")
+        elif verdict == "load":
+            if self.engine.running:
+                self._pending_clip = text  # never swap the text mid-session
+            else:
+                self._load_clip(text)
+
+    def _load_clip(self, text: str) -> None:
+        self.text_input.delete("1.0", "end")
+        self.text_input.insert("1.0", text)
+        self._update_estimate()
+        self._toast("Copied text loaded into Auto Typer")
 
     def _toggle_mode(self, value: str) -> None:
         self.settings.dark_mode = value == "Dark"
@@ -850,6 +941,9 @@ class AutoTyperApp:
             )
 
     def _on_complete(self, elapsed: float, iterations: int) -> None:
+        if self._pending_clip is not None:
+            clip, self._pending_clip = self._pending_clip, None
+            self._load_clip(clip)
         if self.engine.killed:
             self._phase = "killed"
         else:
@@ -1017,6 +1111,8 @@ class AutoTyperApp:
                 armed=self._armed.is_set,
                 on_toggle_armed=self._toggle_armed,
                 on_kill=self._kill,
+                clipboard_mode=lambda: self.settings.clipboard_mode,
+                on_toggle_clipboard_mode=self._emit(self._toggle_clipboard_mode),
             )
         except Exception:  # no system tray here: closing the window quits instead
             self.tray = None
@@ -1066,6 +1162,7 @@ class AutoTyperApp:
         if self.instance is not None:
             self.instance.close()
         self.remote.stop()
+        self.clipboard_watcher.stop()
         self._collect_settings()
         save_settings(self.settings)
         self.engine.stop()
@@ -1077,6 +1174,7 @@ class AutoTyperApp:
         for manager in self._hotkey_managers.values():
             manager.start()
         self._start_background()
+        self._sync_clipboard_watcher()
         if self.start_hidden and self.tray is not None and self.settings.run_in_background:
             self.app.withdraw()
         self.app.mainloop()

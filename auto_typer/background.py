@@ -115,6 +115,8 @@ def start_tray(
     armed: Callable[[], bool],
     on_toggle_armed: Callable[[], None],
     on_kill: Callable[[], None],
+    clipboard_mode: Callable[[], bool],
+    on_toggle_clipboard_mode: Callable[[], None],
 ) -> Any:
     """Show the tray icon on its own thread and return it (a ``pystray.Icon``).
 
@@ -127,6 +129,9 @@ def start_tray(
         pystray.MenuItem("Show Auto Typer", on_show, default=True),
         pystray.MenuItem("Enabled", on_toggle_armed, checked=lambda item: armed()),
         pystray.MenuItem("Kill switch: stop now and go to Standby", on_kill),
+        pystray.MenuItem(
+            "Load copied text", on_toggle_clipboard_mode, checked=lambda item: clipboard_mode()
+        ),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(
             "Keep running when closed",

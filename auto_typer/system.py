@@ -34,6 +34,17 @@ if _IS_WINDOWS:
     _kernel32.GlobalLock.restype = ctypes.c_void_p
     _kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
     _kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    _user32.GetClipboardSequenceNumber.restype = ctypes.c_ulong
+    _user32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+    _user32.RegisterClipboardFormatW.restype = ctypes.c_uint
+    _user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
+
+# Registered formats that mark a clip as private: clipboard managers and
+# monitors (including our own watcher) skip it, and Windows keeps it out of the
+# clipboard history (Win+V) and cloud sync. Typed text may be a password.
+_EXCLUDE_FROM_MONITORS = "ExcludeClipboardContentFromMonitorProcessing"
+_KEEP_OUT_OF_HISTORY = "CanIncludeInClipboardHistory"
+_KEEP_OUT_OF_CLOUD = "CanUploadToCloudClipboard"
 
 
 def _open_clipboard() -> None:
@@ -44,27 +55,55 @@ def _open_clipboard() -> None:
     raise OSError("the clipboard is in use by another program")
 
 
-def copy_text(text: str) -> None:
-    """Put *text* on the clipboard."""
+def _set_clipboard_data(fmt: int, data: bytes) -> None:
+    """Add one format to the open clipboard (it takes the memory over on success)."""
+    handle = _kernel32.GlobalAlloc(_GMEM_MOVEABLE, max(len(data), 1))
+    if not handle:
+        raise OSError("out of memory for the clipboard")
+    ctypes.memmove(_kernel32.GlobalLock(handle), data, len(data))
+    _kernel32.GlobalUnlock(handle)
+    if not _user32.SetClipboardData(fmt, handle):
+        _kernel32.GlobalFree(handle)
+        raise OSError("couldn't write to the clipboard")
+
+
+def copy_text(text: str, *, private: bool = False) -> None:
+    """Put *text* on the clipboard.
+
+    *private* also marks it so clipboard monitors, the Windows clipboard
+    history and cloud clipboard sync leave it alone (used for paste mode).
+    """
     if not _IS_WINDOWS:
         import pyperclip  # optional on other platforms
 
         pyperclip.copy(text)
         return
-    data = text.encode("utf-16-le") + b"\x00\x00"
     _open_clipboard()
     try:
         _user32.EmptyClipboard()
-        handle = _kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(data))
-        if not handle:
-            raise OSError("out of memory for the clipboard")
-        ctypes.memmove(_kernel32.GlobalLock(handle), data, len(data))
-        _kernel32.GlobalUnlock(handle)
-        if not _user32.SetClipboardData(_CF_UNICODETEXT, handle):
-            _kernel32.GlobalFree(handle)
-            raise OSError("couldn't write to the clipboard")
+        _set_clipboard_data(_CF_UNICODETEXT, text.encode("utf-16-le") + b"\x00\x00")
+        if private:
+            no = (0).to_bytes(4, "little")  # DWORD 0
+            _set_clipboard_data(_user32.RegisterClipboardFormatW(_EXCLUDE_FROM_MONITORS), b"")
+            _set_clipboard_data(_user32.RegisterClipboardFormatW(_KEEP_OUT_OF_HISTORY), no)
+            _set_clipboard_data(_user32.RegisterClipboardFormatW(_KEEP_OUT_OF_CLOUD), no)
     finally:
         _user32.CloseClipboard()
+
+
+def clipboard_sequence() -> int:
+    """A number that changes whenever the clipboard does (cheap: no open)."""
+    if not _IS_WINDOWS:
+        return 0
+    return int(_user32.GetClipboardSequenceNumber())
+
+
+def clipboard_is_private() -> bool:
+    """True if the current clip asks monitors to leave it alone."""
+    if not _IS_WINDOWS:
+        return False
+    fmt = _user32.RegisterClipboardFormatW(_EXCLUDE_FROM_MONITORS)
+    return bool(_user32.IsClipboardFormatAvailable(fmt))
 
 
 def read_text() -> str:
