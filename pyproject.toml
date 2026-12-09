@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
 
 [project]
 name = "auto-typer"
-dynamic = ["version"]
+version = "2.3.0"
 description = "A modern and customizable auto-typing application with hotkeys, loops, and human-like typing modes."
 readme = "README.md"
 license = "MIT"
@@ -38,11 +38,11 @@ Repository = "https://github.com/4LPH7/Auto_Typer"
 [project.scripts]
 auto-typer = "auto_typer.app:main"
 
-[tool.setuptools]
-packages = ["auto_typer"]
-
-[tool.setuptools.dynamic]
-version = { attr = "auto_typer.__version__" }
+[tool.maturin]
+manifest-path = "rust/py/Cargo.toml"
+module-name = "auto_typer._core"
+python-source = "."
+include = ["auto_typer/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
