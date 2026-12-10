@@ -95,19 +95,30 @@ fn is_falsy(v: &Value) -> bool {
     }
 }
 
+/// The message's `text`: a non-blank string of at most [`MAX_TEXT_BYTES`].
+pub fn parse_text(payload: &Value) -> Result<String, RemoteError> {
+    let text = match payload.get("text") {
+        Some(Value::String(t)) if !t.trim().is_empty() => t.clone(),
+        _ => {
+            return Err(RemoteError::new(
+                "invalid",
+                "text must be a non-empty string",
+            ))
+        }
+    };
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(RemoteError::new("too_long", "text is over 256 KB"));
+    }
+    Ok(text)
+}
+
 /// Validate a start message. Returns the text and the merged, clamped settings.
 pub fn parse_start(payload: &Value, current: &Settings) -> Result<(String, Settings), RemoteError> {
     let bad = |msg: &str| RemoteError::new("invalid", msg);
     let object = payload
         .as_object()
         .ok_or_else(|| bad("the message must be a JSON object"))?;
-    let text = match object.get("text") {
-        Some(Value::String(t)) if !t.trim().is_empty() => t.clone(),
-        _ => return Err(bad("text must be a non-empty string")),
-    };
-    if text.len() > MAX_TEXT_BYTES {
-        return Err(RemoteError::new("too_long", "text is over 256 KB"));
-    }
+    let text = parse_text(payload)?;
     let empty = Map::new();
     let raw: &Map<String, Value> = match object.get("settings") {
         None => &empty,
@@ -221,6 +232,7 @@ impl<H: RemoteHost> Commands<H> {
             .unwrap_or_else(|| json!(kind));
         let result = match kind {
             "start" => self.start(device_id, message),
+            "clipboard" => self.clipboard(device_id, message),
             "pause" | "resume" | "stop" => self
                 .check(kind)
                 .and_then(|()| self.host.command(kind, json!({}))),
@@ -256,6 +268,41 @@ impl<H: RemoteHost> Commands<H> {
     fn start(&self, device_id: &str, message: &Value) -> Result<Value, RemoteError> {
         // Standby first: a replayed id must not answer "ok" while Auto Typer is disarmed.
         self.check("start")?;
+        self.once(device_id, message, || {
+            let (text, settings) = parse_start(message, &self.host.settings())?;
+            self.host
+                .command("start", json!({ "text": text, "settings": settings }))
+        })
+    }
+
+    /// Text from the phone's clipboard. `clipboard` puts it on the PC's clipboard and `load` into
+    /// the text box (both work on Standby); `type` also starts typing, so it is gated like `start`.
+    fn clipboard(&self, device_id: &str, message: &Value) -> Result<Value, RemoteError> {
+        let mode = message.get("mode").and_then(Value::as_str).unwrap_or("");
+        if !matches!(mode, "clipboard" | "load" | "type") {
+            return Err(RemoteError::new(
+                "invalid",
+                "mode must be clipboard, load or type",
+            ));
+        }
+        if mode == "type" {
+            self.check("start")?;
+        }
+        self.once(device_id, message, || {
+            let text = parse_text(message)?;
+            self.host
+                .command("clipboard", json!({ "text": text, "mode": mode }))
+        })
+    }
+
+    /// Run `action` unless this device already sent the same `request_id` (a retry after a lost
+    /// ack): then answer `{duplicate: true}` without running it again.
+    fn once(
+        &self,
+        device_id: &str,
+        message: &Value,
+        action: impl FnOnce() -> Result<Value, RemoteError>,
+    ) -> Result<Value, RemoteError> {
         let request_id = message.get("request_id").filter(|v| !v.is_null()).cloned();
         if let Some(id) = &request_id {
             let recent = self.recent_starts.lock().unwrap_or_else(|e| e.into_inner());
@@ -263,10 +310,7 @@ impl<H: RemoteHost> Commands<H> {
                 return Ok(json!({ "duplicate": true }));
             }
         }
-        let (text, settings) = parse_start(message, &self.host.settings())?;
-        let reply = self
-            .host
-            .command("start", json!({ "text": text, "settings": settings }))?;
+        let reply = action()?;
         if let Some(id) = request_id {
             let mut recent = self.recent_starts.lock().unwrap_or_else(|e| e.into_inner());
             let ids = recent.entry(device_id.to_string()).or_default();
@@ -431,6 +475,29 @@ mod tests {
             c.handle("p", &json!({"type": "teleport"}))["error"],
             "unsupported"
         );
+    }
+
+    #[test]
+    fn clipboard_modes_reach_the_desktop_and_only_typing_obeys_standby() {
+        let c = commands();
+        let clip = |mode: &str, id: &str| json!({"type": "clipboard", "request_id": id, "text": "hi", "mode": mode});
+        for mode in ["clipboard", "load", "type"] {
+            assert_eq!(c.handle("p", &clip(mode, mode))["ok"], true, "{mode}");
+        }
+        assert_eq!(c.handle("p", &clip("load", "load"))["duplicate"], true);
+        let calls = c.host().calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[2],
+            ("clipboard".into(), json!({"text": "hi", "mode": "type"}))
+        );
+
+        c.set_arming(false, false);
+        assert_eq!(c.handle("p", &clip("type", "t2"))["error"], "standby");
+        assert_eq!(c.handle("p", &clip("clipboard", "c2"))["ok"], true);
+        assert_eq!(c.handle("p", &clip("paste", "x"))["error"], "invalid");
+        let blank = json!({"type": "clipboard", "text": "  ", "mode": "load"});
+        assert_eq!(c.handle("p", &blank)["error"], "invalid");
     }
 
     #[test]

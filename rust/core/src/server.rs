@@ -21,6 +21,7 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tungstenite::{Message, WebSocket};
 
+use crate::discovery::Advert;
 use crate::pairing::{Device, Registry};
 use crate::protocol::{self, Hello, Peer, Reject, Session};
 use crate::remote::{is_local_address, Commands, RemoteHost, DEFAULT_PORT, MAX_TEXT_BYTES};
@@ -103,6 +104,8 @@ struct Worker {
     port: u16,
     accept: JoinHandle<()>,
     connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// The mDNS advert; None on a loopback bind (tests) or where multicast fails.
+    advert: Option<Advert>,
 }
 
 /// The phone remote server. Created stopped; [`RemoteServer::start`] listens.
@@ -166,10 +169,21 @@ impl<H: RemoteHost + 'static> RemoteServer<H> {
                 .spawn(move || accept_loop(&listener, &shared, &connections))
                 .map_err(|e| e.to_string())?
         };
+        // Advertise only on a LAN-facing bind: tests on 127.0.0.1 must stay quiet.
+        let lan = host
+            .parse::<std::net::IpAddr>()
+            .map_or(true, |ip| !ip.is_loopback());
+        let advert = if lan {
+            let name = self.shared.commands.host().settings().pc_name;
+            Advert::start(&name, &self.shared.pc_id, bound).ok()
+        } else {
+            None
+        };
         self.worker = Some(Worker {
             port: bound,
             accept,
             connections,
+            advert,
         });
         Ok(())
     }
@@ -179,6 +193,7 @@ impl<H: RemoteHost + 'static> RemoteServer<H> {
         let Some(worker) = self.worker.take() else {
             return;
         };
+        drop(worker.advert); // say goodbye on the LAN first
         self.shared.stop.store(true, Ordering::SeqCst);
         let _ = worker.accept.join();
         let handles: Vec<_> = lock(&worker.connections).drain(..).collect();

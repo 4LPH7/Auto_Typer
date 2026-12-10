@@ -51,6 +51,8 @@ pub struct Settings {
     pub clipboard_mode: bool,
     /// Start the phone remote with the app, so paired phones reconnect.
     pub remote_enabled: bool,
+    /// The name phones see when they look for PCs (mDNS); never the computer name.
+    pub pc_name: String,
 }
 
 impl Default for Settings {
@@ -76,6 +78,7 @@ impl Default for Settings {
             kill_lock: false,
             clipboard_mode: false,
             remote_enabled: false,
+            pc_name: "Auto Typer PC".into(),
         }
     }
 }
