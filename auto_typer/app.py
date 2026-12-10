@@ -16,16 +16,18 @@ import threading
 import time
 import tkinter
 import tkinter.filedialog
+import webbrowser
 from collections.abc import Callable
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
+from pathlib import Path
 from tkinter import messagebox
 from typing import Any
 
 import customtkinter as ctk
 import segno
 
-from . import _core, system
+from . import _core, system, updater
 from .background import SingleInstance, start_tray, write_icon
 from .clipboard import ClipboardFilter, ClipboardWatcher
 from .config import Settings, load_settings, save_settings, settings_path
@@ -190,6 +192,7 @@ class AutoTyperApp:
         self._pairing_code = ""
         self._pairing_until = 0.0
         self._phones_shown_connected: list[str] | None = None
+        self._update: updater.Release | None = None  # a newer release, once found
 
         self._build_ui()
         self._apply_settings_to_ui()
@@ -255,6 +258,12 @@ class AutoTyperApp:
             text_color=TEXT,
         )
         self.phone_button.pack(side="right", padx=(0, 8))
+        # Shown only when a newer release exists (packed by _on_update_found).
+        self.update_button = ctk.CTkButton(
+            header, text="Update", command=self._install_update, width=72, height=28,
+            corner_radius=14, font=self.font_small, fg_color=ACCENT, hover_color=ACCENT,
+            text_color=GROUND,
+        )
         # Master switch: Enabled arms every trigger, Standby disarms them all.
         self.arm_switch = ctk.CTkSwitch(
             header, text="", command=self._on_arm_switch, font=self.font_small,
@@ -1292,6 +1301,70 @@ class AutoTyperApp:
                         fill="#000000", width=0,
                     )
 
+    # -------------------------------------------------------------- updates
+
+    def _check_for_update(self) -> None:
+        """Worker thread: ask GitHub once; offline or rate-limited is simply no news."""
+        try:
+            release = updater.fetch_latest()
+        except (OSError, ValueError):
+            return
+        if release is not None:
+            self._events.put((self._on_update_found, (release,)))
+
+    def _on_update_found(self, release: updater.Release) -> None:
+        self._update = release
+        self.update_button.configure(text=f"Update to {release.label}")
+        self.update_button.configure(width=120)
+        self.update_button.pack(side="right", padx=(0, 8), before=self.phone_button)
+        if self.tray is not None and self.app.state() == "withdrawn":
+            self.tray.notify(f"Auto Typer {release.label} is available. Open Auto Typer to update.", "Auto Typer")
+
+    def _install_update(self) -> None:
+        release = self._update
+        if release is None:
+            return
+        exe = updater.running_exe()
+        if exe is None:  # running from source: nothing to replace
+            webbrowser.open(release.page)
+            return
+        if self.engine.running:
+            messagebox.showinfo("Update", "Stop typing first, then update.", parent=self.app)
+            return
+        if not messagebox.askyesno(
+            "Update Auto Typer",
+            f"Download Auto Typer {release.label} and restart into it?\n\n"
+            "It replaces this copy in place; your settings and paired phones stay.",
+            parent=self.app,
+        ):
+            return
+        self.update_button.configure(text="Downloading…", state="disabled")
+
+        def download() -> None:
+            try:
+                new = updater.stage(release, exe)
+            except (OSError, updater.UpdateError) as exc:
+                self._events.put((self._update_failed, (str(exc),)))
+                return
+            self._events.put((self._finish_update, (exe, new)))
+
+        threading.Thread(target=download, daemon=True).start()
+
+    def _update_failed(self, message: str) -> None:
+        self.update_button.configure(text="Update", state="normal")
+        messagebox.showerror("Update", f"Couldn't update: {message}", parent=self.app)
+
+    def _finish_update(self, exe: Path, new: Path) -> None:
+        """Tk thread: swap the exe, start the new copy and quit this one."""
+        try:
+            updater.swap(exe, new)
+            updater.relaunch(exe, os.getpid())
+        except OSError as exc:
+            new.unlink(missing_ok=True)
+            self._update_failed(str(exc))
+            return
+        self._quit()
+
     # ----------------------------------------------------------- background
 
     def _start_background(self) -> None:
@@ -1317,6 +1390,8 @@ class AutoTyperApp:
                 system.set_autostart(True)  # keep the entry current if the exe moved
         except OSError:
             pass
+        if self.settings.check_updates:
+            threading.Thread(target=self._check_for_update, daemon=True).start()
         if self.settings.remote_enabled:  # paired phones reconnect on their own
             try:
                 self.remote.start()
@@ -1403,6 +1478,14 @@ def main(argv: list[str] | None = None) -> None:
         except Exception:  # any failure is the answer; there is no console to report to
             code = 1
         os._exit(code)
+    if "--after-update" in args:  # the copy we replaced is quitting: let it go first
+        try:
+            updater.wait_for_exit(int(args[args.index("--after-update") + 1]))
+        except (IndexError, ValueError):
+            pass
+    exe = updater.running_exe()
+    if exe is not None:
+        updater.cleanup(exe)  # what an update left: the replaced exe, a broken download
     instance = SingleInstance.claim()
     if instance is None:
         return  # Auto Typer is already running; it was asked to show its window

@@ -53,6 +53,8 @@ pub struct Settings {
     pub remote_enabled: bool,
     /// The name phones see when they look for PCs (mDNS); never the computer name.
     pub pc_name: String,
+    /// Look for a newer release at startup.
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -79,6 +81,7 @@ impl Default for Settings {
             clipboard_mode: false,
             remote_enabled: false,
             pc_name: "Auto Typer PC".into(),
+            check_updates: true,
         }
     }
 }
