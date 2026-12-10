@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Added
+- **Clipboard Mode.** Switch on "Load copied text" (settings or tray) and every copy lands in the
+  text box, with a short notice. Auto Typer's own pastes, private clips from password managers,
+  repeats and text over 256 KB are skipped; a copy made while typing waits for the session to end.
+- **Paste mode keeps text private.** What it puts on the clipboard is marked so the Windows
+  clipboard history (Win+V), cloud clipboard and clipboard monitors leave it alone.
 - **Kill switch.** A red Kill button, a tray item, the phone remote, or `Ctrl+Alt+Backspace`
   (rebindable) stops typing at once — mid-word, mid-countdown, mid-`{Sleep}` — releases any keys
   Auto Typer was holding, and puts it on Standby. Only the PC can switch it back on.

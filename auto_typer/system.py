@@ -34,6 +34,19 @@ if _IS_WINDOWS:
     _kernel32.GlobalLock.restype = ctypes.c_void_p
     _kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
     _kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    _user32.GetClipboardSequenceNumber.restype = ctypes.c_ulong
+    _user32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+    _user32.RegisterClipboardFormatW.restype = ctypes.c_uint
+    _user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
+    _user32.GetClipboardData.argtypes = [ctypes.c_uint]
+    _user32.GetClipboardOwner.restype = ctypes.c_void_p
+
+# Registered formats that mark a clip as private: clipboard managers and
+# monitors (including our own watcher) skip it, and Windows keeps it out of the
+# clipboard history (Win+V) and cloud sync. Typed text may be a password.
+_EXCLUDE_FROM_MONITORS = "ExcludeClipboardContentFromMonitorProcessing"
+_KEEP_OUT_OF_HISTORY = "CanIncludeInClipboardHistory"
+_KEEP_OUT_OF_CLOUD = "CanUploadToCloudClipboard"
 
 
 def _open_clipboard() -> None:
@@ -44,27 +57,125 @@ def _open_clipboard() -> None:
     raise OSError("the clipboard is in use by another program")
 
 
-def copy_text(text: str) -> None:
-    """Put *text* on the clipboard."""
+def _set_clipboard_data(fmt: int, data: bytes) -> None:
+    """Add one format to the open clipboard (it takes the memory over on success)."""
+    handle = _kernel32.GlobalAlloc(_GMEM_MOVEABLE, max(len(data), 1))
+    if not handle:
+        raise OSError("out of memory for the clipboard")
+    ctypes.memmove(_kernel32.GlobalLock(handle), data, len(data))
+    _kernel32.GlobalUnlock(handle)
+    if not _user32.SetClipboardData(fmt, handle):
+        _kernel32.GlobalFree(handle)
+        raise OSError("couldn't write to the clipboard")
+
+
+def _format(name: str) -> int:
+    fmt = int(_user32.RegisterClipboardFormatW(name))
+    if not fmt:
+        raise OSError(f"couldn't register the clipboard format {name}")
+    return fmt
+
+
+def copy_text(text: str, *, private: bool = False) -> None:
+    """Put *text* on the clipboard.
+
+    *private* also marks it so clipboard monitors, the Windows clipboard
+    history and cloud clipboard sync leave it alone (used for paste mode). The
+    marks go on first, and a failure empties the clipboard, so private text is
+    never published unmarked.
+    """
     if not _IS_WINDOWS:
         import pyperclip  # optional on other platforms
 
         pyperclip.copy(text)
         return
-    data = text.encode("utf-16-le") + b"\x00\x00"
     _open_clipboard()
     try:
         _user32.EmptyClipboard()
-        handle = _kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(data))
-        if not handle:
-            raise OSError("out of memory for the clipboard")
-        ctypes.memmove(_kernel32.GlobalLock(handle), data, len(data))
-        _kernel32.GlobalUnlock(handle)
-        if not _user32.SetClipboardData(_CF_UNICODETEXT, handle):
-            _kernel32.GlobalFree(handle)
-            raise OSError("couldn't write to the clipboard")
+        try:
+            if private:
+                no = (0).to_bytes(4, "little")  # DWORD 0
+                _set_clipboard_data(_format(_EXCLUDE_FROM_MONITORS), b"")
+                _set_clipboard_data(_format(_KEEP_OUT_OF_HISTORY), no)
+                _set_clipboard_data(_format(_KEEP_OUT_OF_CLOUD), no)
+            _set_clipboard_data(_CF_UNICODETEXT, text.encode("utf-16-le") + b"\x00\x00")
+        except OSError:
+            _user32.EmptyClipboard()
+            raise
     finally:
         _user32.CloseClipboard()
+
+
+def clipboard_sequence() -> int:
+    """A number that changes whenever the clipboard does (cheap: no open)."""
+    if not _IS_WINDOWS:
+        return 0
+    return int(_user32.GetClipboardSequenceNumber())
+
+
+def _dword_is_zero(fmt: int) -> bool:
+    handle = _user32.GetClipboardData(fmt)
+    if not handle:
+        return False
+    pointer = _kernel32.GlobalLock(handle)
+    if not pointer:
+        return False
+    try:
+        return ctypes.c_uint32.from_address(pointer).value == 0
+    finally:
+        _kernel32.GlobalUnlock(handle)
+
+
+def _is_private_open() -> bool:
+    """With the clipboard open: does the clip ask monitors to leave it alone?
+    Password managers use any of these marks."""
+    available = _user32.IsClipboardFormatAvailable
+    if available(_format(_EXCLUDE_FROM_MONITORS)) or available(_format("Clipboard Viewer Ignore")):
+        return True
+    return any(
+        available(fmt) and _dword_is_zero(fmt)
+        for fmt in (_format(_KEEP_OUT_OF_HISTORY), _format(_KEEP_OUT_OF_CLOUD))
+    )
+
+
+def _owned_by_us() -> bool:
+    """With the clipboard open: did a window of this process write the clip?
+    (Ctrl+C / Ctrl+X in Auto Typer's own text box, for example.)"""
+    owner = _user32.GetClipboardOwner()
+    if not owner:
+        return False
+    pid = ctypes.c_ulong()
+    _user32.GetWindowThreadProcessId(owner, ctypes.byref(pid))
+    return pid.value == os.getpid()
+
+
+def read_copied_text() -> str | None:
+    """The clipboard's text for Clipboard Mode, or None when it must not be read:
+    a private clip, a clip Auto Typer's own window wrote, no text, or a clip
+    that changed while it was being read. The checks and the read happen in one
+    clipboard open, so a clip can't turn private between them."""
+    if not _IS_WINDOWS:
+        return None
+    before = clipboard_sequence()
+    _open_clipboard()
+    try:
+        # Owner first: our own (Tk) clips use delayed rendering, and asking for
+        # their data would have Tk render them; we never need it.
+        if _owned_by_us() or _is_private_open():
+            return None
+        handle = _user32.GetClipboardData(_CF_UNICODETEXT)
+        if not handle:
+            return None
+        pointer = _kernel32.GlobalLock(handle)
+        if not pointer:
+            return None
+        try:
+            text = ctypes.wstring_at(pointer)
+        finally:
+            _kernel32.GlobalUnlock(handle)
+    finally:
+        _user32.CloseClipboard()
+    return text if clipboard_sequence() == before else None
 
 
 def read_text() -> str:

@@ -2,32 +2,12 @@
 mainloop, no hotkey hooks, no tray, no typing)."""
 
 import time
-import tkinter
 
 import pytest
+from conftest import pump
 
 from auto_typer.config import Settings, load_settings, settings_path
 from auto_typer.remote import RemoteError
-
-
-@pytest.fixture
-def app(tmp_path, monkeypatch):
-    monkeypatch.setenv("APPDATA", str(tmp_path))  # never the user's settings
-    from auto_typer.app import AutoTyperApp
-
-    try:
-        instance = AutoTyperApp(None)
-    except tkinter.TclError as exc:  # no display
-        pytest.skip(f"Tk unavailable: {exc}")
-    yield instance
-    instance.engine.stop()
-    instance.app.destroy()
-
-
-def pump(app) -> None:
-    while not app._events.empty():
-        fn, args = app._events.get_nowait()
-        fn(*args)
 
 
 def saved(predicate, timeout=2.0) -> bool:

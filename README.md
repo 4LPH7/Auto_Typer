@@ -18,7 +18,8 @@ A modern and customizable auto-typing application built with Python 3.15 and Cus
 - **Key Combinations**: `{Ctrl+A}`, `{Ctrl+Shift+S}`, `{Alt+F4}`, `{Win+R}` press the combination.
 - **Pauses in the Text**: `{Sleep 500}` (also `Delay` / `Wait`) waits that many milliseconds before going on.
 - **Pause if the Window Changes**: if another window takes focus mid-typing, Auto Typer pauses instead of typing into it. After a `{Sleep}` it follows whichever window is active, so text can open a window and type into it: `{Win+R}{Sleep 500}notepad{Enter}`.
-- **Paste Mode**: put the text on the clipboard and press Ctrl+V instead of typing it — instant, for long texts into targets that allow pasting.
+- **Paste Mode**: put the text on the clipboard and press Ctrl+V instead of typing it — instant, for long texts into targets that allow pasting. Pasted text is kept out of the Windows clipboard history (Win+V) and cloud clipboard.
+- **Clipboard Mode** ("Load copied text"): whatever you copy anywhere lands in Auto Typer's text box, ready to type with your hotkey or the phone; a small notice confirms it (a tray notification while the window is hidden). It skips Auto Typer's own pastes, text that password managers mark private, repeats, and anything over 256 KB, and it waits for a running session to finish before swapping the text. It is off on Standby.
 - **Human Mode**: Randomized per-chunk speed jitter (±%) for realistic typing.
 - **Saved Settings**: Speed, delay, hotkey, theme, and options persist across sessions (`%APPDATA%/AutoTyper/settings.json`).
 - **Dark and Light Mode**: Light / Dark toggle in the header; preference is remembered.

@@ -47,6 +47,8 @@ pub struct Settings {
     pub armed: bool,
     /// Set by the kill switch; only the desktop may re-arm while it is set.
     pub kill_lock: bool,
+    /// Load newly copied text into the text box.
+    pub clipboard_mode: bool,
 }
 
 impl Default for Settings {
@@ -70,6 +72,7 @@ impl Default for Settings {
             focus_guard: true,
             armed: true,
             kill_lock: false,
+            clipboard_mode: false,
         }
     }
 }
