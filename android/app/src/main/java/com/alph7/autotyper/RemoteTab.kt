@@ -16,6 +16,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -31,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.alph7.autotyper.net.ClipMode
 import com.alph7.autotyper.net.LinkState
 
 const val TARGET_BLUETOOTH = "bluetooth"
@@ -113,6 +115,19 @@ private fun PcRemote(model: RemoteViewModel, onOpenConnection: () -> Unit, onOpt
         status.killLock -> StatusPill("Standby · killed", colors.errorContainer, colors.onErrorContainer)
         !status.armed -> StatusPill("Standby", colors.tertiaryContainer, colors.onTertiaryContainer)
         else -> StatusPill("Connected · encrypted", colors.primaryContainer, colors.onPrimaryContainer)
+    }
+    // One tap: this phone's clipboard to the PC (read now, while the app is in front).
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilledTonalButton(
+            onClick = { model.sendClipboard(ClipMode.CLIPBOARD) },
+            enabled = status != null,
+            modifier = Modifier.weight(1f),
+        ) { Text("Sync clipboard") }
+        OutlinedButton(
+            onClick = { model.sendClipboard(ClipMode.LOAD) },
+            enabled = status != null,
+            modifier = Modifier.weight(1f),
+        ) { Text("Load clipboard") }
     }
     SwitchRow(
         label = "Enabled",

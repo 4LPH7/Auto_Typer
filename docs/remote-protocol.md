@@ -85,6 +85,7 @@ Phone → PC. Every command carries a `request_id` (any string); its `ack` has t
 | `pause`, `resume`, `stop` | | |
 | `kill` | | runs on the PC at once, not queued behind its window |
 | `arm` | `armed` (bool) | |
+| `clipboard` | `text`, `mode` | the phone's clipboard; see [Clipboard sync](#clipboard-sync) |
 | `ping` | | answered with `{"type": "pong"}`; send every 15 s |
 
 PC → phone:
@@ -126,6 +127,21 @@ Status object:
 - The PC remembers the last 16 `request_id`s per phone: a repeat isn't run again and its ack carries
   `"duplicate": true`. Reuse the id only to retry the same start.
 
+### Clipboard sync
+
+`{"type": "clipboard", "request_id": "…", "text": "…", "mode": "clipboard" | "load" | "type"}`:
+
+- `clipboard` puts the text on the PC's clipboard, marked private (kept out of Windows clipboard
+  history and cloud sync) and noted as Auto Typer's own write, so Clipboard Mode doesn't load it back.
+- `load` puts it in Auto Typer's text box (refused with `running` while typing).
+- `type` loads it and starts typing with the PC's settings; like `start`, it gets `standby` on Standby.
+
+`clipboard` and `load` work on Standby. Text limits and `request_id` deduplication are as for `start`.
+The phone reads its clipboard only when the user taps **Sync clipboard**, uses the Quick Settings
+tile, shares text to Auto Typer, or (opt-in) opens the app after copying something new; Android 10+
+allows no background reads. Clips another app marks private (Android 13+) are never auto-synced and
+ask before a manual send.
+
 ### Master switch and kill switch
 
 `armed` is the PC's master switch. On Standby, `start` and `resume` get `standby`, checked before the
@@ -157,6 +173,18 @@ from a phone gets `rearm_at_pc`: only the PC re-arms after a kill.
 | 4400 | bad hello, bad frame, unexpected message | reconnect |
 | 4408 | handshake took over 5 s, or 45 s without an authenticated frame | reconnect |
 | 1001 | the PC remote is switching off | reconnect with backoff |
+
+## Discovery
+
+While the remote is on, the PC advertises `_autotyper._tcp.local.` over mDNS: instance name = the
+**PC name** set in the Phone dialog (default "Auto Typer PC"), host name `autotyper-<12 hex of
+pc_id>.local.` (never the computer's name), TXT `v=2` and `id=<pc_id>` only, and the bound port. It
+is not advertised on a loopback bind and is withdrawn when the remote stops.
+
+The phone (Android `NsdManager`) matches answers by the TXT `id`, takes their IPv4 address, and
+treats them as hints: when a paired PC can't be reached at its saved address and mDNS shows it
+elsewhere, the phone tries there and saves the new address only after a verified `welcome`. The
+pairing form lists unpaired PCs on the Wi-Fi to fill in the address; pairing still needs the code.
 
 ## Limits
 

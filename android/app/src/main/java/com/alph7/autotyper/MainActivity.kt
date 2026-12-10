@@ -5,21 +5,29 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.viewModels
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -31,13 +39,31 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.alph7.autotyper.data.AppStore
 import com.alph7.autotyper.data.Keys
 import com.alph7.autotyper.data.appDataStore
+import com.alph7.autotyper.net.ClipMode
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private val pc: RemoteViewModel by viewModels()
+    private var wentToBackground = true // opening the app counts as coming back to it
+
+    override fun onStop() {
+        super.onStop()
+        wentToBackground = true
+    }
+
+    // Android 10+ lets an app read the clipboard only while it has focus: this is the moment.
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) return
+        pc.onWindowFocused(returnedFromBackground = wentToBackground)
+        wentToBackground = false
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -70,6 +96,8 @@ private fun AppRoot(shared: String?) {
     val pc: RemoteViewModel = viewModel()
     val library: LibraryViewModel = viewModel()
 
+    var shareChoice by rememberSaveable { mutableStateOf(shared) } // asked once: send it to the PC?
+
     LaunchedEffect(Unit) { store.snapshot()[Keys.TARGET]?.let { target = it } }
     LaunchedEffect(shared) {
         shared?.let {
@@ -79,6 +107,24 @@ private fun AppRoot(shared: String?) {
     }
     // Errors and notices as snackbars, once per new message.
     LaunchedEffect(pc.problem) { pc.problem?.let { snackbar.showSnackbar(it) } }
+    LaunchedEffect(pc.notice) {
+        pc.notice?.let {
+            snackbar.showSnackbar(it)
+            pc.clearNotice()
+        }
+    }
+    shareChoice?.let { text ->
+        if (pc.current != null) SendToPcSheet(onPick = { mode -> pc.sendText(text, mode) }) { shareChoice = null }
+    }
+    pc.sensitiveClip?.let {
+        AlertDialog(
+            onDismissRequest = { pc.confirmSensitiveClip(false) },
+            title = { Text("Send a private clip?") },
+            text = { Text("The app that copied this marked it private, like a password. Send it to your PC anyway?") },
+            confirmButton = { TextButton(onClick = { pc.confirmSensitiveClip(true) }) { Text("Send") } },
+            dismissButton = { TextButton(onClick = { pc.confirmSensitiveClip(false) }) { Text("Cancel") } },
+        )
+    }
     LaunchedEffect(bluetooth.message) { bluetooth.message?.let { snackbar.showSnackbar(it) } }
     BackHandler(enabled = tab != Tab.REMOTE) { tab = Tab.REMOTE }
 
@@ -115,6 +161,25 @@ private fun AppRoot(shared: String?) {
                 )
                 Tab.CONNECTION -> ConnectionTab(pc, bluetooth)
             }
+        }
+    }
+}
+
+/** Shared text and a PC paired: what should the PC do with it? (It is already in the editor.) */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SendToPcSheet(onPick: (String) -> Unit, onDone: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDone) {
+        Column(Modifier.padding(horizontal = 24.dp).padding(bottom = 32.dp)) {
+            Text("Send to your PC", style = MaterialTheme.typography.titleMedium)
+            listOf(
+                ClipMode.TYPE to "Type it now",
+                ClipMode.LOAD to "Load into Auto Typer",
+                ClipMode.CLIPBOARD to "Put on the PC's clipboard",
+            ).forEach { (mode, label) ->
+                TextButton(onClick = { onPick(mode); onDone() }, modifier = Modifier.fillMaxWidth()) { Text(label) }
+            }
+            TextButton(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text("Keep it on this phone") }
         }
     }
 }

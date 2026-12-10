@@ -26,6 +26,7 @@ object Keys {
     val BT_ARMED = booleanPreferencesKey("bt_armed")
     val PAIRED_PCS = stringPreferencesKey("paired_pcs") // PairedPcsCodec JSON; device keys Keystore-wrapped
     val CURRENT_PC = stringPreferencesKey("current_pc") // pc id
+    val AUTO_SYNC_CLIPBOARD = booleanPreferencesKey("auto_sync_clipboard") // opt-in, off by default
     // Protocol v1 pairing (plaintext code): read once to ask for re-pairing, then deleted.
     val PC_HOST = stringPreferencesKey("pc_host")
     val PC_PORT = intPreferencesKey("pc_port")
