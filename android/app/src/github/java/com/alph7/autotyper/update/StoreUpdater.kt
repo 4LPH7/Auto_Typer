@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -36,7 +37,7 @@ class StoreUpdater(private val activity: ComponentActivity) {
         abandonLeftovers()
         val current = parseVersion(BuildConfig.VERSION_NAME) ?: return@withContext null
         val latest = try {
-            get(LATEST_URL).use { parseRelease(it.body.string()) }
+            get(LATEST_URL).use { parseRelease(it.content.string()) }
         } catch (_: IOException) {
             null
         }
@@ -77,10 +78,10 @@ class StoreUpdater(private val activity: ComponentActivity) {
             installer.openSession(id).use { session ->
                 val digest = MessageDigest.getInstance("SHA-256")
                 get(target.assets.getValue(APK_ASSET)).use { response ->
-                    val length = response.body.contentLength()
+                    val length = response.content.contentLength()
                     if (length > MAX_APK_BYTES) throw IOException("the download is too large")
                     session.openWrite("base.apk", 0, length).use { out ->
-                        response.body.byteStream().use { input ->
+                        response.content.byteStream().use { input ->
                             val buffer = ByteArray(64 * 1024)
                             var total = 0L
                             while (true) {
@@ -132,8 +133,12 @@ class StoreUpdater(private val activity: ComponentActivity) {
         return response
     }
 
+    // OkHttp 4 types the body as nullable; a response from execute() always has one.
+    private val Response.content: ResponseBody
+        get() = body ?: throw IOException("empty response")
+
     private fun readLimited(response: Response, limit: Long): String {
-        val source = response.body.source()
+        val source = response.content.source()
         if (!source.request(limit + 1)) return source.buffer.readUtf8()
         throw IOException("the checksum file is too large")
     }
