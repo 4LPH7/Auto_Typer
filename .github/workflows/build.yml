@@ -17,11 +17,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.15'
+      # One command per step: a multi-line pwsh step only fails on its last command.
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --manifest-path rust/Cargo.toml --all --check
+      - run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+      # Core crate only: the pyo3 extension crate's test binary may not link.
+      - run: cargo test --manifest-path rust/Cargo.toml -p auto_typer_core
       - run: pip install -e .[dev]
       - run: ruff check .
       - run: mypy
       - run: python -m pytest -q
       - run: pyinstaller build_exe.spec --noconfirm
+      # The exe is a GUI-subsystem app: run it through Start-Process -Wait so the
+      # step waits for it and reads its real exit code.
+      - name: Self-check the built exe
+        timeout-minutes: 5
+        run: |
+          $p = Start-Process dist\AutoTyper.exe -ArgumentList '--self-check' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "self-check exited $($p.ExitCode)"; exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: AutoTyper.exe

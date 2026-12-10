@@ -12,6 +12,18 @@
 
 ### Changed
 - Android needs Android 9 (API 28) or later.
+- **Rust core.** The tokenizer, typing engine, settings and phone-remote server run in a Rust
+  extension (`auto_typer._core`); the Python app is a thin layer over it.
+
+### Fixed
+- **Esc stops once.** It used to fire a stop for every hotkey listener (three times).
+- **Hotkeys match either Ctrl/Alt/Shift/Win key.** A hotkey saved with the left Ctrl now also fires
+  with the right one, and generic names (`ctrl`) match both sides.
+- **Captured hotkeys are saved immediately**, not only when Auto Typer quits.
+- **No freeze between the typing engine and the window.** Reading the engine's state while the focus
+  guard compared windows could deadlock the app.
+- CI runs `cargo fmt`, `cargo clippy` and the Rust tests, and checks that the built exe starts
+  (`AutoTyper.exe --self-check`).
 
 ## 2.3.0 — 2026-11-17
 

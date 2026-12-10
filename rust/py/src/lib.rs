@@ -10,11 +10,12 @@ use auto_typer_core::engine::{Engine, Host};
 use auto_typer_core::keys::{self, CapsMode, Token};
 use auto_typer_core::remote::{self, busy, RemoteError, RemoteHost};
 use auto_typer_core::server::RemoteServer as CoreServer;
+use pyo3::call::PyCallArgs;
 use pyo3::exceptions::{PyOSError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::call::PyCallArgs;
 use pyo3::types::PyList;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 
 // --- token <-> Python tuples -------------------------------------------------
 
@@ -23,9 +24,9 @@ fn token_to_py<'py>(py: Python<'py>, token: &Token) -> PyResult<Bound<'py, PyAny
     Ok(match token {
         Token::Char(c) => ("char", c.to_string()).into_pyobject(py)?.into_any(),
         Token::Key(name) => ("key", name.clone()).into_pyobject(py)?.into_any(),
-        Token::Combo { modifiers, key } => {
-            ("combo", modifiers.clone(), key.clone()).into_pyobject(py)?.into_any()
-        }
+        Token::Combo { modifiers, key } => ("combo", modifiers.clone(), key.clone())
+            .into_pyobject(py)?
+            .into_any(),
         Token::Pause(seconds) => ("pause", *seconds).into_pyobject(py)?.into_any(),
     })
 }
@@ -43,29 +44,42 @@ fn token_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Token> {
             key: obj.get_item(2)?.extract()?,
         },
         "pause" => Token::Pause(obj.get_item(1)?.extract()?),
-        other => return Err(PyValueError::new_err(format!("unknown token kind {other:?}"))),
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown token kind {other:?}"
+            )))
+        }
     };
     Ok(token)
 }
 
 fn tokens_from_py(items: &Bound<'_, PyAny>) -> PyResult<Vec<Token>> {
-    items.try_iter()?.map(|item| token_from_py(&item?)).collect()
+    items
+        .try_iter()?
+        .map(|item| token_from_py(&item?))
+        .collect()
 }
 
 fn caps_from_str(mode: &str) -> PyResult<CapsMode> {
-    CapsMode::parse(mode).ok_or_else(|| PyValueError::new_err(format!("unknown caps mode {mode:?}")))
+    CapsMode::parse(mode)
+        .ok_or_else(|| PyValueError::new_err(format!("unknown caps mode {mode:?}")))
 }
 
 // --- tokenizer and caps ------------------------------------------------------
 
 #[pyfunction]
 fn tokenize<'py>(py: Python<'py>, text: &str) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    keys::tokenize(text).iter().map(|t| token_to_py(py, t)).collect()
+    keys::tokenize(text)
+        .iter()
+        .map(|t| token_to_py(py, t))
+        .collect()
 }
 
 #[pyfunction]
 fn parse_marker<'py>(py: Python<'py>, raw: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
-    keys::parse_marker(raw).map(|t| token_to_py(py, &t)).transpose()
+    keys::parse_marker(raw)
+        .map(|t| token_to_py(py, &t))
+        .transpose()
 }
 
 #[pyfunction]
@@ -110,7 +124,10 @@ fn load_settings_json(path: Option<String>) -> String {
 #[pyo3(signature = (settings_json, path=None))]
 fn save_settings_json(settings_json: &str, path: Option<String>) -> PyResult<bool> {
     let settings = parse_settings(settings_json)?;
-    Ok(config::save_settings(&settings, path.as_deref().map(std::path::Path::new)))
+    Ok(config::save_settings(
+        &settings,
+        path.as_deref().map(std::path::Path::new),
+    ))
 }
 
 #[pyfunction]
@@ -130,17 +147,16 @@ fn make_code() -> String {
 // --- typing engine -----------------------------------------------------------
 
 /// A window identity: the Python object the foreground callable returned.
-struct PyWindow(Py<PyAny>);
-
-impl Clone for PyWindow {
-    fn clone(&self) -> Self {
-        Python::with_gil(|py| PyWindow(self.0.clone_ref(py)))
-    }
-}
+///
+/// Shared through an `Arc` so cloning never takes the GIL: the engine may clone it
+/// while holding its own lock, and no lock may be held while waiting for the GIL.
+#[derive(Clone)]
+struct PyWindow(Arc<Py<PyAny>>);
 
 impl PartialEq for PyWindow {
     fn eq(&self, other: &Self) -> bool {
-        Python::with_gil(|py| self.0.bind(py).eq(other.0.bind(py)).unwrap_or(false))
+        Arc::ptr_eq(&self.0, &other.0)
+            || Python::with_gil(|py| self.0.bind(py).eq(other.0.bind(py)).unwrap_or(false))
     }
 }
 
@@ -168,9 +184,8 @@ impl Host for PyEngineHost {
 
     fn type_chunk(&self, chunk: &str, keys: &[String], interval: f64) {
         Python::with_gil(|py| {
-            let result = PyList::new(py, keys).and_then(|list| {
-                self.writer.bind(py).call1((chunk, list, interval))
-            });
+            let result = PyList::new(py, keys)
+                .and_then(|list| self.writer.bind(py).call1((chunk, list, interval)));
             if let Err(err) = result {
                 err.print(py);
             }
@@ -184,7 +199,7 @@ impl Host for PyEngineHost {
     fn foreground(&self) -> Option<PyWindow> {
         Python::with_gil(|py| match self.foreground.bind(py).call0() {
             Ok(window) if window.is_none() => None,
-            Ok(window) => Some(PyWindow(window.unbind())),
+            Ok(window) => Some(PyWindow(Arc::new(window.unbind()))),
             Err(err) => {
                 err.print(py);
                 None
@@ -217,7 +232,10 @@ impl Host for PyEngineHost {
     }
 }
 
-#[pyclass]
+/// Every method releases the GIL before touching engine state: the worker thread
+/// takes the GIL to call Python callbacks, so holding the GIL while waiting for an
+/// engine lock could deadlock.
+#[pyclass(frozen)]
 struct TypingEngine {
     engine: Engine<PyEngineHost>,
 }
@@ -249,36 +267,36 @@ impl TypingEngine {
     }
 
     /// Start typing `text`; `settings_json` is a JSON object of Settings fields.
-    fn start(&self, text: &str, settings_json: &str) -> PyResult<bool> {
+    fn start(&self, py: Python<'_>, text: &str, settings_json: &str) -> PyResult<bool> {
         let settings = parse_settings(settings_json)?;
-        Ok(self.engine.start(text, &settings))
+        Ok(py.allow_threads(|| self.engine.start(text, &settings)))
     }
 
-    fn stop(&self) {
-        self.engine.stop();
+    fn stop(&self, py: Python<'_>) {
+        py.allow_threads(|| self.engine.stop());
     }
 
-    fn pause(&self) {
-        self.engine.pause();
+    fn pause(&self, py: Python<'_>) {
+        py.allow_threads(|| self.engine.pause());
     }
 
-    fn resume(&self, countdown_s: i64) {
-        self.engine.resume(countdown_s);
-    }
-
-    #[getter]
-    fn running(&self) -> bool {
-        self.engine.running()
+    fn resume(&self, py: Python<'_>, countdown_s: i64) {
+        py.allow_threads(|| self.engine.resume(countdown_s));
     }
 
     #[getter]
-    fn paused(&self) -> bool {
-        self.engine.paused()
+    fn running(&self, py: Python<'_>) -> bool {
+        py.allow_threads(|| self.engine.running())
     }
 
     #[getter]
-    fn elapsed(&self) -> f64 {
-        self.engine.elapsed()
+    fn paused(&self, py: Python<'_>) -> bool {
+        py.allow_threads(|| self.engine.paused())
+    }
+
+    #[getter]
+    fn elapsed(&self, py: Python<'_>) -> f64 {
+        py.allow_threads(|| self.engine.elapsed())
     }
 }
 
@@ -311,21 +329,35 @@ fn remote_error_from_py(py: Python<'_>, err: PyErr) -> RemoteError {
 
 impl RemoteHost for PyRemoteHost {
     fn status(&self) -> Value {
-        Python::with_gil(|py| match self.status.bind(py).call0().and_then(|s| s.extract::<String>()) {
-            Ok(text) => json_or(&text, Value::Object(Default::default())),
-            Err(err) => {
-                err.print(py);
-                Value::Object(Default::default())
+        Python::with_gil(|py| {
+            match self
+                .status
+                .bind(py)
+                .call0()
+                .and_then(|s| s.extract::<String>())
+            {
+                Ok(text) => json_or(&text, Value::Object(Default::default())),
+                Err(err) => {
+                    err.print(py);
+                    Value::Object(Default::default())
+                }
             }
         })
     }
 
     fn settings(&self) -> Settings {
-        Python::with_gil(|py| match self.settings.bind(py).call0().and_then(|s| s.extract::<String>()) {
-            Ok(text) => Settings::from_json(&text),
-            Err(err) => {
-                err.print(py);
-                Settings::default()
+        Python::with_gil(|py| {
+            match self
+                .settings
+                .bind(py)
+                .call0()
+                .and_then(|s| s.extract::<String>())
+            {
+                Ok(text) => Settings::from_json(&text),
+                Err(err) => {
+                    err.print(py);
+                    Settings::default()
+                }
             }
         })
     }
@@ -343,9 +375,25 @@ impl RemoteHost for PyRemoteHost {
     }
 }
 
-#[pyclass]
+/// Frozen with an interior mutex so concurrent calls from several Python threads
+/// never hit "Already mutably borrowed". Every method releases the GIL first: the
+/// server thread takes the GIL to run callbacks, and `stop` joins that thread.
+#[pyclass(frozen)]
 struct RemoteServer {
-    inner: CoreServer<PyRemoteHost>,
+    inner: Mutex<CoreServer<PyRemoteHost>>,
+}
+
+impl RemoteServer {
+    fn with<T>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut CoreServer<PyRemoteHost>) -> T + Send,
+    ) -> T
+    where
+        T: Send,
+    {
+        py.allow_threads(|| f(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner())))
+    }
 }
 
 #[pymethods]
@@ -353,55 +401,63 @@ impl RemoteServer {
     #[new]
     fn new(status: Py<PyAny>, settings: Py<PyAny>, command: Py<PyAny>) -> Self {
         RemoteServer {
-            inner: CoreServer::new(PyRemoteHost { status, settings, command }),
+            inner: Mutex::new(CoreServer::new(PyRemoteHost {
+                status,
+                settings,
+                command,
+            })),
         }
     }
 
     /// Serve on `host:port` with a fresh code. Raises OSError if no port can be bound.
-    fn start(&mut self, py: Python<'_>, host: &str, port: u16) -> PyResult<()> {
-        py.allow_threads(|| self.inner.start(host, port))
+    fn start(&self, py: Python<'_>, host: &str, port: u16) -> PyResult<()> {
+        self.with(py, |s| s.start(host, port))
             .map_err(PyOSError::new_err)
     }
 
-    fn stop(&mut self, py: Python<'_>) {
-        py.allow_threads(|| self.inner.stop());
+    fn stop(&self, py: Python<'_>) {
+        self.with(py, |s| s.stop());
     }
 
     #[getter]
-    fn running(&self) -> bool {
-        self.inner.running()
+    fn running(&self, py: Python<'_>) -> bool {
+        self.with(py, |s| s.running())
     }
 
     #[getter]
-    fn port(&self) -> u16 {
-        self.inner.port()
+    fn port(&self, py: Python<'_>) -> u16 {
+        self.with(py, |s| s.port())
     }
 
     #[getter]
-    fn code(&self) -> String {
-        self.inner.code()
+    fn code(&self, py: Python<'_>) -> String {
+        self.with(py, |s| s.code())
     }
 
     /// Seconds since the last authorized request, or None.
     #[getter]
-    fn last_seen_age(&self) -> Option<f64> {
-        self.inner.remote().last_seen_age().map(|d| d.as_secs_f64())
+    fn last_seen_age(&self, py: Python<'_>) -> Option<f64> {
+        self.with(py, |s| s.remote().last_seen_age().map(|d| d.as_secs_f64()))
     }
 
-    fn pair_uri(&self, host: &str) -> String {
-        remote::pair_uri(host, self.inner.port(), &self.inner.code())
+    fn pair_uri(&self, py: Python<'_>, host: &str) -> String {
+        self.with(py, |s| remote::pair_uri(host, s.port(), &s.code()))
     }
 
     /// Answer one request without HTTP: returns (status, JSON text).
     fn handle(
         &self,
+        py: Python<'_>,
         method: &str,
         path: &str,
         client_ip: &str,
         authorization: Option<&str>,
         body: &[u8],
     ) -> (u16, String) {
-        let (status, reply) = self.inner.remote().handle(method, path, client_ip, authorization, body);
+        let (status, reply) = self.with(py, |s| {
+            s.remote()
+                .handle(method, path, client_ip, authorization, body)
+        });
         (status, reply.to_string())
     }
 }
