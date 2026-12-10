@@ -7,14 +7,16 @@
 
 use auto_typer_core::arming::{self, Source};
 use auto_typer_core::config::{self, Settings};
+use auto_typer_core::crypto;
 use auto_typer_core::engine::{Engine, Host};
 use auto_typer_core::keys::{self, CapsMode, Token};
-use auto_typer_core::remote::{self, busy, Remote, RemoteError, RemoteHost};
-use auto_typer_core::server::RemoteServer as CoreServer;
+use auto_typer_core::pairing::Device;
+use auto_typer_core::remote::{self, busy, RemoteError, RemoteHost};
+use auto_typer_core::server::{RemoteServer as CoreServer, ServerHandle};
 use pyo3::call::PyCallArgs;
 use pyo3::exceptions::{PyOSError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyList;
+use pyo3::types::{PyBytes, PyList};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
@@ -138,11 +140,6 @@ fn validate_settings_json(settings_json: &str) -> PyResult<String> {
 
 fn parse_settings(json: &str) -> PyResult<Settings> {
     serde_json::from_str(json).map_err(|e| PyValueError::new_err(e.to_string()))
-}
-
-#[pyfunction]
-fn make_code() -> String {
-    remote::make_code()
 }
 
 /// Why `action` may not run now (`"standby"` or `"rearm_at_pc"`), or None if it may.
@@ -337,29 +334,80 @@ impl TypingEngine {
 
 // --- phone remote -----------------------------------------------------------
 
-/// The desktop side of the remote. Each callable returns or takes JSON text.
+/// The desktop side of the remote. Status, settings and commands travel as JSON text.
 struct PyRemoteHost {
     status: Py<PyAny>,
     settings: Py<PyAny>,
     command: Py<PyAny>,
+    kill: Py<PyAny>,
+    approve: Py<PyAny>,
+    enrolled: Py<PyAny>,
+    activated: Py<PyAny>,
 }
 
 fn json_or(text: &str, fallback: Value) -> Value {
     serde_json::from_str(text).unwrap_or(fallback)
 }
 
-/// Map a Python exception to an HTTP reply: timeouts become 503, `RemoteError` keeps its status.
+/// Map a Python exception to a refusal: a timeout is `busy`; a `RemoteError` keeps its meaning
+/// through its HTTP-style status (409 running, 423 standby, 403 rearm_at_pc, 400 invalid).
 fn remote_error_from_py(py: Python<'_>, err: PyErr) -> RemoteError {
     if err.is_instance_of::<PyTimeoutError>(py) {
         return busy();
     }
     let value = err.value(py);
-    let status = value.getattr("status").and_then(|s| s.extract::<u16>());
     let message = value.str().map(|s| s.to_string()).unwrap_or_default();
-    match status {
-        Ok(code) => RemoteError::new(code, message),
-        Err(_) => RemoteError::new(500, format!("the PC app hit an error: {message}")),
-    }
+    let code = match value.getattr("status").and_then(|s| s.extract::<u16>()) {
+        Ok(409) => "running",
+        Ok(423) => "standby",
+        Ok(403) => "rearm_at_pc",
+        Ok(413) => "too_long",
+        Ok(400) => "invalid",
+        Ok(503) => "busy",
+        _ => return RemoteError::new("error", format!("the PC app hit an error: {message}")),
+    };
+    RemoteError::new(code, message)
+}
+
+fn call_bool(callback: &Py<PyAny>, args: impl for<'py> PyCallArgs<'py>) -> bool {
+    Python::with_gil(|py| {
+        match callback
+            .bind(py)
+            .call1(args)
+            .and_then(|r| r.extract::<bool>())
+        {
+            Ok(answer) => answer,
+            Err(err) => {
+                err.print(py);
+                false
+            }
+        }
+    })
+}
+
+/// A device as Python sees it: `(id, name, key bytes, active)`.
+fn device_from_py(item: &Bound<'_, PyAny>) -> PyResult<Device> {
+    let (id, name, key, active): (String, String, Vec<u8>, bool) = item.extract()?;
+    let key: [u8; 32] = key
+        .try_into()
+        .map_err(|_| PyValueError::new_err("a device key is 32 bytes"))?;
+    Ok(Device {
+        id,
+        name,
+        key,
+        active,
+    })
+}
+
+fn device_to_py<'py>(py: Python<'py>, device: &Device) -> PyResult<Bound<'py, PyAny>> {
+    Ok((
+        device.id.clone(),
+        device.name.clone(),
+        PyBytes::new(py, &device.key),
+        device.active,
+    )
+        .into_pyobject(py)?
+        .into_any())
 }
 
 impl RemoteHost for PyRemoteHost {
@@ -408,17 +456,51 @@ impl RemoteHost for PyRemoteHost {
             Ok(json_or(&reply, Value::Object(Default::default())))
         })
     }
+
+    fn kill(&self) {
+        call_quietly(&self.kill, ());
+    }
+
+    fn approve_device(&self, name: &str, ip: &str) -> bool {
+        call_bool(&self.approve, (name, ip))
+    }
+
+    fn device_enrolled(&self, device: &Device) -> bool {
+        Python::with_gil(|py| {
+            let args = (
+                device.id.clone(),
+                device.name.clone(),
+                PyBytes::new(py, &device.key),
+            );
+            match self
+                .enrolled
+                .bind(py)
+                .call1(args)
+                .and_then(|r| r.extract::<bool>())
+            {
+                Ok(saved) => saved,
+                Err(err) => {
+                    err.print(py);
+                    false
+                }
+            }
+        })
+    }
+
+    fn device_activated(&self, id: &str) {
+        call_quietly(&self.activated, (id,));
+    }
 }
 
-/// Frozen with an interior mutex so concurrent calls from several Python threads
-/// never hit "Already mutably borrowed". Every method releases the GIL first: the
-/// server thread takes the GIL to run callbacks, and `stop` joins that thread.
+/// Frozen with an interior mutex so concurrent calls from several Python threads never hit
+/// "Already mutably borrowed". Every method releases the GIL first: connection threads take the
+/// GIL to run callbacks, and `stop` joins them.
 #[pyclass(frozen)]
 struct RemoteServer {
     inner: Mutex<CoreServer<PyRemoteHost>>,
-    /// The request handler, reachable without the mutex: `set_arming` runs inside
-    /// the global-hotkey callback and must never wait for `stop` to finish a join.
-    remote: Arc<Remote<PyRemoteHost>>,
+    /// Everything but start/stop, without the mutex: `set_arming` runs inside the global-hotkey
+    /// callback and must never wait for `stop` to finish its joins.
+    handle: ServerHandle<PyRemoteHost>,
 }
 
 impl RemoteServer {
@@ -436,21 +518,42 @@ impl RemoteServer {
 
 #[pymethods]
 impl RemoteServer {
+    /// `devices` are `(id, name, key bytes, active)` tuples as saved by the desktop.
     #[new]
-    fn new(status: Py<PyAny>, settings: Py<PyAny>, command: Py<PyAny>) -> Self {
-        let server = CoreServer::new(PyRemoteHost {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        status: Py<PyAny>,
+        settings: Py<PyAny>,
+        command: Py<PyAny>,
+        kill: Py<PyAny>,
+        approve: Py<PyAny>,
+        enrolled: Py<PyAny>,
+        activated: Py<PyAny>,
+        pc_id: String,
+        devices: Vec<Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let devices = devices
+            .iter()
+            .map(device_from_py)
+            .collect::<PyResult<Vec<_>>>()?;
+        let host = PyRemoteHost {
             status,
             settings,
             command,
-        });
-        let remote = server.remote_handle();
-        RemoteServer {
+            kill,
+            approve,
+            enrolled,
+            activated,
+        };
+        let server = CoreServer::new(host, pc_id, devices);
+        let handle = server.handle();
+        Ok(RemoteServer {
             inner: Mutex::new(server),
-            remote,
-        }
+            handle,
+        })
     }
 
-    /// Serve on `host:port` with a fresh code. Raises OSError if no port can be bound.
+    /// Listen on `host:port`. Raises OSError if no port can be bound.
     fn start(&self, py: Python<'_>, host: &str, port: u16) -> PyResult<()> {
         self.with(py, |s| s.start(host, port))
             .map_err(PyOSError::new_err)
@@ -471,50 +574,73 @@ impl RemoteServer {
     }
 
     #[getter]
-    fn code(&self, py: Python<'_>) -> String {
-        py.allow_threads(|| self.remote.code())
+    fn pc_id(&self) -> String {
+        self.handle.pc_id()
     }
 
-    /// Mirror the desktop's master switch and kill lock for the phone's requests.
-    /// Never waits on the server mutex (safe inside a global-hotkey callback).
+    /// Mirror the desktop's master switch and kill lock. Never waits on the server mutex
+    /// (safe inside a global-hotkey callback).
     fn set_arming(&self, armed: bool, kill_lock: bool) {
-        self.remote.set_arming(armed, kill_lock);
+        self.handle.set_arming(armed, kill_lock);
     }
 
-    /// Seconds since the last authorized request, or None.
-    #[getter]
-    fn last_seen_age(&self, py: Python<'_>) -> Option<f64> {
-        py.allow_threads(|| self.remote.last_seen_age().map(|d| d.as_secs_f64()))
+    /// Open a one-time enrollment code (canonical, 20 characters) for pairing a phone.
+    fn begin_enrollment(&self, py: Python<'_>) -> String {
+        py.allow_threads(|| self.handle.begin_enrollment())
     }
 
-    fn pair_uri(&self, py: Python<'_>, host: &str) -> String {
-        let port = self.with(py, |s| s.port());
-        remote::pair_uri(host, port, &self.remote.code())
+    fn cancel_enrollment(&self, py: Python<'_>) {
+        py.allow_threads(|| self.handle.cancel_enrollment());
     }
 
-    /// Answer one request without HTTP: returns (status, JSON text).
-    fn handle(
-        &self,
-        py: Python<'_>,
-        method: &str,
-        path: &str,
-        client_ip: &str,
-        authorization: Option<&str>,
-        body: &[u8],
-    ) -> (u16, String) {
-        let (status, reply) = py.allow_threads(|| {
-            self.remote
-                .handle(method, path, client_ip, authorization, body)
-        });
-        (status, reply.to_string())
+    fn set_devices(&self, py: Python<'_>, devices: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
+        let devices = devices
+            .iter()
+            .map(device_from_py)
+            .collect::<PyResult<Vec<_>>>()?;
+        py.allow_threads(|| self.handle.set_devices(devices));
+        Ok(())
     }
+
+    fn devices<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        let devices = py.allow_threads(|| self.handle.devices());
+        devices.iter().map(|d| device_to_py(py, d)).collect()
+    }
+
+    /// Ids of the phones connected right now.
+    fn connected(&self, py: Python<'_>) -> Vec<String> {
+        py.allow_threads(|| self.handle.connected())
+    }
+
+    /// Forget a device and close its open sessions.
+    fn revoke(&self, py: Python<'_>, device_id: &str) -> bool {
+        py.allow_threads(|| self.handle.revoke(device_id))
+    }
+
+    /// Push the desktop's status (JSON text) to connected phones.
+    fn publish(&self, py: Python<'_>, status_json: String) {
+        py.allow_threads(|| self.handle.publish(status_json));
+    }
+}
+
+/// `XXXXX-XXXXX-XXXXX-XXXXX` for showing an enrollment code.
+#[pyfunction]
+fn group_code(code: &str) -> String {
+    crypto::group_code(code)
+}
+
+/// A new random PC id (32 hex characters), made once and saved by the desktop.
+#[pyfunction]
+fn new_pc_id() -> String {
+    crypto::hex(&crypto::random_bytes::<16>())
 }
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PROTOCOL_VERSION", remote::PROTOCOL_VERSION)?;
     m.add("DEFAULT_PORT", remote::DEFAULT_PORT)?;
-    m.add("MAX_BODY_BYTES", remote::MAX_BODY_BYTES)?;
+    m.add("MAX_TEXT_BYTES", remote::MAX_TEXT_BYTES)?;
+    m.add("WS_PATH", auto_typer_core::server::PATH)?;
     m.add_function(wrap_pyfunction!(tokenize, m)?)?;
     m.add_function(wrap_pyfunction!(parse_marker, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_key_name, m)?)?;
@@ -526,7 +652,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_settings_json, m)?)?;
     m.add_function(wrap_pyfunction!(save_settings_json, m)?)?;
     m.add_function(wrap_pyfunction!(validate_settings_json, m)?)?;
-    m.add_function(wrap_pyfunction!(make_code, m)?)?;
+    m.add_function(wrap_pyfunction!(group_code, m)?)?;
+    m.add_function(wrap_pyfunction!(new_pc_id, m)?)?;
     m.add_function(wrap_pyfunction!(arming_check, m)?)?;
     m.add_class::<TypingEngine>()?;
     m.add_class::<RemoteServer>()?;

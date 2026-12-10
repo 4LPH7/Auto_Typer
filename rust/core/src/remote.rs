@@ -1,31 +1,25 @@
-//! Phone-remote protocol (v1): pairing, auth, validation and routing.
+//! Phone-remote commands (protocol v2): validation, the master switch, duplicate starts.
 //!
-//! Port of the logic in `auto_typer/remote.py`. HTTP transport lives in
-//! `server.rs`; this module answers one request at a time. The wire format is
-//! documented in `docs/remote-protocol.md` and must not change.
+//! The transport (WebSocket, handshake, encryption) lives in `server.rs`; this module answers one
+//! decrypted message at a time. docs/remote-protocol.md documents every message.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::arming::{self, Refusal, Source};
 use crate::config::Settings;
 use crate::keys::CapsMode;
+use crate::pairing::Device;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const DEFAULT_PORT: u16 = 8765;
-pub const MAX_BODY_BYTES: usize = 256 * 1024;
+/// The longest text a phone may send, in UTF-8 bytes.
+pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 
-const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O or 1/I
-const CODE_LENGTH: usize = 8;
-const MAX_FAILURES: usize = 5;
-const FAILURE_WINDOW: Duration = Duration::from_secs(60);
-const COMMANDS: [&str; 6] = ["start", "pause", "resume", "stop", "kill", "arm"];
 const INT_SETTINGS: [&str; 5] = [
     "speed_ms",
     "delay_ms",
@@ -34,59 +28,60 @@ const INT_SETTINGS: [&str; 5] = [
     "start_delay_ms",
 ];
 const BOOL_SETTINGS: [&str; 3] = ["paste_mode", "focus_guard", "start_delay_enabled"];
-const BUSY_MESSAGE: &str = "the PC app is busy, try again";
+/// Start request ids remembered per device, so a retried start types once.
+const RECENT_STARTS: usize = 16;
 
-/// A refusal to send back to the phone, with its HTTP status.
+/// A refusal sent back to the phone as `ack {ok: false, error: code, message}`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteError {
-    pub status: u16,
+    pub code: &'static str,
     pub message: String,
 }
 
 impl RemoteError {
-    pub fn new(status: u16, message: impl Into<String>) -> Self {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         RemoteError {
-            status,
+            code,
             message: message.into(),
         }
     }
+}
+
+/// The PC app answered too slowly (e.g. a dialog was open).
+pub fn busy() -> RemoteError {
+    RemoteError::new("busy", "the PC app is busy, try again")
 }
 
 /// What the remote needs from the desktop app.
 pub trait RemoteHost: Send + Sync {
     fn status(&self) -> Value;
     fn settings(&self) -> Settings;
-    /// Run a command; `args` is `{"text", "settings"}` for start, `{}` otherwise.
-    /// Returns the JSON reply, or an error with its HTTP status.
+    /// Run a command on the desktop: `start` (`{text, settings}`), `pause`, `resume`, `stop`,
+    /// `arm` (`{armed}`). Returns the reply or a refusal.
     fn command(&self, name: &str, args: Value) -> Result<Value, RemoteError>;
+    /// The kill switch, at once and without waiting for the desktop's window.
+    fn kill(&self);
+    /// Ask the user whether this phone may control the PC. May block while the user decides.
+    fn approve_device(&self, name: &str, ip: &str) -> bool;
+    /// Save a newly enrolled device (with its key) before the phone is told it. False = not saved.
+    fn device_enrolled(&self, device: &Device) -> bool;
+    /// A device logged in with its key for the first time.
+    fn device_activated(&self, _id: &str) {}
 }
 
-/// Eight characters from the no-lookalikes alphabet. 40 bits; lockout caps guessing.
-pub fn make_code() -> String {
-    let mut rng = rand::rng();
-    (0..CODE_LENGTH)
-        .map(|_| {
-            let i = rand::Rng::random_range(&mut rng, 0..CODE_ALPHABET.len());
-            CODE_ALPHABET[i] as char
-        })
-        .collect()
-}
-
-/// Whether a client address is on a private or loopback network.
+/// Whether a client address is on a private, link-local or loopback network.
 pub fn is_local_address(raw: &str) -> bool {
     match raw.parse::<IpAddr>() {
         Ok(IpAddr::V4(v4)) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
-        Ok(IpAddr::V6(v6)) => {
-            let first = v6.segments()[0];
-            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
-        }
+        Ok(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_local_address(&v4.to_string()),
+            None => {
+                let first = v6.segments()[0];
+                v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+            }
+        },
         Err(_) => false,
     }
-}
-
-/// The QR payload the Android app parses.
-pub fn pair_uri(host: &str, port: u16, code: &str) -> String {
-    format!("autotyper://pair?host={host}&port={port}&code={code}&v={PROTOCOL_VERSION}")
 }
 
 fn is_falsy(v: &Value) -> bool {
@@ -100,16 +95,19 @@ fn is_falsy(v: &Value) -> bool {
     }
 }
 
-/// Validate a start payload. Returns the text and the merged, clamped settings.
+/// Validate a start message. Returns the text and the merged, clamped settings.
 pub fn parse_start(payload: &Value, current: &Settings) -> Result<(String, Settings), RemoteError> {
-    let bad = |msg: &str| RemoteError::new(400, msg);
+    let bad = |msg: &str| RemoteError::new("invalid", msg);
     let object = payload
         .as_object()
-        .ok_or_else(|| bad("body must be a JSON object"))?;
+        .ok_or_else(|| bad("the message must be a JSON object"))?;
     let text = match object.get("text") {
         Some(Value::String(t)) if !t.trim().is_empty() => t.clone(),
         _ => return Err(bad("text must be a non-empty string")),
     };
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(RemoteError::new("too_long", "text is over 256 KB"));
+    }
     let empty = Map::new();
     let raw: &Map<String, Value> = match object.get("settings") {
         None => &empty,
@@ -166,39 +164,32 @@ fn set_bool(s: &mut Settings, name: &str, value: bool) {
 }
 
 fn refused(refusal: Refusal) -> RemoteError {
-    let status = match refusal {
-        Refusal::Standby => 423,
-        Refusal::RearmAtPc => 403,
-    };
-    RemoteError::new(status, refusal.message())
-}
-
-/// Auth state and request routing. Thread-safe; the HTTP layer calls [`Remote::handle`].
-pub struct Remote<H: RemoteHost> {
-    host: H,
-    code: Mutex<String>,
-    failures: Mutex<HashMap<String, Vec<Instant>>>,
-    last_start_id: Mutex<Option<Value>>,
-    last_seen: Mutex<Option<Instant>>,
-    // The desktop's master switch and kill lock, mirrored here so a refusal never
-    // waits on the desktop app (and comes before the duplicate-request shortcut).
-    // One atomic for both, so a reader never sees half of an update.
-    arming: AtomicU8,
+    RemoteError::new(refusal.code(), refusal.message())
 }
 
 const ARMED: u8 = 1;
 const KILL_LOCK: u8 = 2;
 
-impl<H: RemoteHost> Remote<H> {
-    pub fn new(host: H, code: String) -> Self {
-        Remote {
+/// Answers the phone's commands. Thread-safe: every connection calls [`Commands::handle`].
+pub struct Commands<H: RemoteHost> {
+    host: H,
+    // The desktop's master switch and kill lock, mirrored so a refusal never waits on the
+    // desktop app (and comes before the duplicate-start shortcut). One atomic for both.
+    arming: AtomicU8,
+    recent_starts: Mutex<HashMap<String, VecDeque<Value>>>,
+}
+
+impl<H: RemoteHost> Commands<H> {
+    pub fn new(host: H) -> Self {
+        Commands {
             host,
-            code: Mutex::new(code),
-            failures: Mutex::new(HashMap::new()),
-            last_start_id: Mutex::new(None),
-            last_seen: Mutex::new(None),
             arming: AtomicU8::new(ARMED),
+            recent_starts: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn host(&self) -> &H {
+        &self.host
     }
 
     /// Mirror the desktop's master switch and kill lock.
@@ -207,199 +198,100 @@ impl<H: RemoteHost> Remote<H> {
         self.arming.store(bits, Ordering::SeqCst);
     }
 
-    fn check(&self, action: &str) -> Result<(), RemoteError> {
+    pub fn arming(&self) -> (bool, bool) {
         let bits = self.arming.load(Ordering::SeqCst);
-        arming::check(
-            action,
-            bits & ARMED != 0,
-            bits & KILL_LOCK != 0,
-            Source::Phone,
-        )
-        .map_err(refused)
+        (bits & ARMED != 0, bits & KILL_LOCK != 0)
     }
 
-    /// Install a new pairing code and forget lockouts, the last start id and last-seen time.
-    pub fn reset(&self, code: String) {
-        *self.code.lock().unwrap_or_else(|e| e.into_inner()) = code;
-        self.failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        *self.last_start_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.last_seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    fn check(&self, action: &str) -> Result<(), RemoteError> {
+        let (armed, kill_lock) = self.arming();
+        arming::check(action, armed, kill_lock, Source::Phone).map_err(refused)
     }
 
-    /// Time since the last request that passed authorization, if any.
-    pub fn last_seen_age(&self) -> Option<Duration> {
-        self.last_seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(|t| t.elapsed())
-    }
-
-    pub fn code(&self) -> String {
-        self.code.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    pub fn host(&self) -> &H {
-        &self.host
-    }
-
-    /// Answer one request with (HTTP status, JSON reply).
-    pub fn handle(
-        &self,
-        method: &str,
-        path: &str,
-        client_ip: &str,
-        authorization: Option<&str>,
-        body: &[u8],
-    ) -> (u16, Value) {
-        match self.route(method, path, client_ip, authorization, body) {
-            Ok(reply) => (200, reply),
-            Err(e) => (e.status, json!({ "error": e.message })),
+    /// Answer one decrypted message from `device_id`: an `ack` (or `pong`).
+    pub fn handle(&self, device_id: &str, message: &Value) -> Value {
+        let kind = message.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "ping" {
+            return json!({ "type": "pong" });
         }
-    }
-
-    fn route(
-        &self,
-        method: &str,
-        path: &str,
-        client_ip: &str,
-        authorization: Option<&str>,
-        body: &[u8],
-    ) -> Result<Value, RemoteError> {
-        if !is_local_address(client_ip) {
-            return Err(RemoteError::new(
-                403,
-                "only devices on your local network can connect",
-            ));
-        }
-        self.authorize(client_ip, authorization)?;
-
-        if method == "GET" && path == "/api/status" {
-            return Ok(self.host.status());
-        }
-        let command = path.strip_prefix("/api/").unwrap_or(path);
-        if method != "POST" || !COMMANDS.contains(&command) {
-            return Err(RemoteError::new(404, "not found"));
-        }
-        if body.len() > MAX_BODY_BYTES {
-            return Err(RemoteError::new(413, "text is too long"));
-        }
-        let payload: Value = if body.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_slice(body)
-                .map_err(|_| RemoteError::new(400, "body is not valid JSON"))?
+        let reference = message
+            .get("request_id")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!(kind));
+        let result = match kind {
+            "start" => self.start(device_id, message),
+            "pause" | "resume" | "stop" => self
+                .check(kind)
+                .and_then(|()| self.host.command(kind, json!({}))),
+            "kill" => {
+                self.host.kill();
+                Ok(json!({}))
+            }
+            "arm" => match message.get("armed").and_then(Value::as_bool) {
+                Some(armed) => self
+                    .check(if armed { "arm" } else { "disarm" })
+                    .and_then(|()| self.host.command("arm", json!({ "armed": armed }))),
+                None => Err(RemoteError::new("invalid", "armed must be true or false")),
+            },
+            _ => Err(RemoteError::new(
+                "unsupported",
+                format!("unknown message {kind:?}"),
+            )),
         };
-
-        match command {
-            "start" => self.start(&payload),
-            "arm" => {
-                let armed = payload
-                    .get("armed")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| RemoteError::new(400, "armed must be true or false"))?;
-                self.check(if armed { "arm" } else { "disarm" })?;
-                self.host.command("arm", json!({ "armed": armed }))
+        match result {
+            Ok(reply) => {
+                let mut ack = json!({ "type": "ack", "ref": reference, "ok": true });
+                if reply.get("duplicate") == Some(&Value::Bool(true)) {
+                    ack["duplicate"] = Value::Bool(true);
+                }
+                ack
             }
-            _ => {
-                self.check(command)?;
-                self.host.command(command, json!({}))
-            }
+            Err(e) => json!({
+                "type": "ack", "ref": reference, "ok": false, "error": e.code, "message": e.message,
+            }),
         }
     }
 
-    fn start(&self, payload: &Value) -> Result<Value, RemoteError> {
-        // Standby is checked before the duplicate shortcut: a replayed id must not
-        // answer "ok" while Auto Typer is disarmed.
+    fn start(&self, device_id: &str, message: &Value) -> Result<Value, RemoteError> {
+        // Standby first: a replayed id must not answer "ok" while Auto Typer is disarmed.
         self.check("start")?;
-        let request_id = payload.get("request_id").filter(|v| !v.is_null()).cloned();
+        let request_id = message.get("request_id").filter(|v| !v.is_null()).cloned();
         if let Some(id) = &request_id {
-            if self
-                .last_start_id
-                .lock()
-                .map(|last| last.as_ref() == Some(id))
-                .unwrap_or(false)
-            {
-                return Ok(json!({ "ok": true, "duplicate": true }));
+            let recent = self.recent_starts.lock().unwrap_or_else(|e| e.into_inner());
+            if recent.get(device_id).is_some_and(|ids| ids.contains(id)) {
+                return Ok(json!({ "duplicate": true }));
             }
         }
-        let (text, settings) = parse_start(payload, &self.host.settings())?;
-        let args = json!({ "text": text, "settings": settings });
-        let reply = self.host.command("start", args)?;
-        if let Ok(mut last) = self.last_start_id.lock() {
-            *last = request_id;
+        let (text, settings) = parse_start(message, &self.host.settings())?;
+        let reply = self
+            .host
+            .command("start", json!({ "text": text, "settings": settings }))?;
+        if let Some(id) = request_id {
+            let mut recent = self.recent_starts.lock().unwrap_or_else(|e| e.into_inner());
+            let ids = recent.entry(device_id.to_string()).or_default();
+            ids.push_back(id);
+            while ids.len() > RECENT_STARTS {
+                ids.pop_front();
+            }
         }
         Ok(reply)
     }
-
-    fn authorize(&self, client_ip: &str, authorization: Option<&str>) -> Result<(), RemoteError> {
-        let now = Instant::now();
-        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        let recent: Vec<Instant> = failures
-            .get(client_ip)
-            .map(|times| {
-                times
-                    .iter()
-                    .copied()
-                    .filter(|t| now.duration_since(*t) < FAILURE_WINDOW)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if recent.len() >= MAX_FAILURES {
-            failures.insert(client_ip.to_string(), recent);
-            return Err(RemoteError::new(
-                429,
-                "too many wrong codes, try again in a minute",
-            ));
-        }
-        let raw = authorization.unwrap_or("");
-        let supplied = raw
-            .strip_prefix("Bearer ")
-            .unwrap_or(raw)
-            .trim()
-            .to_uppercase();
-        let mut recent = recent;
-        let code = self.code();
-        // Before the first start() there is no code; "" must never authorize.
-        if code.is_empty() || !constant_time_eq(supplied.as_bytes(), code.as_bytes()) {
-            recent.push(now);
-            failures.insert(client_ip.to_string(), recent);
-            return Err(RemoteError::new(401, "wrong pairing code"));
-        }
-        failures.insert(client_ip.to_string(), recent);
-        drop(failures);
-        *self.last_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
-        Ok(())
-    }
-}
-
-/// Compare without an early exit on the first differing byte.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// Busy reply used by hosts that cannot answer in time.
-pub fn busy() -> RemoteError {
-    RemoteError::new(503, BUSY_MESSAGE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex as StdMutex;
 
+    #[derive(Default)]
     struct Fake {
-        calls: StdMutex<Vec<(String, Value)>>,
+        calls: Mutex<Vec<(String, Value)>>,
+        kills: Mutex<u32>,
     }
 
     impl RemoteHost for Fake {
         fn status(&self) -> Value {
-            json!({"version": 1, "phase": "ready"})
+            json!({"phase": "ready"})
         }
         fn settings(&self) -> Settings {
             Settings::default()
@@ -408,212 +300,147 @@ mod tests {
             self.calls.lock().unwrap().push((name.into(), args));
             Ok(json!({"ok": true}))
         }
-    }
-
-    const CODE: &str = "K7Q2M9XD";
-    const LAN: &str = "192.168.1.20";
-
-    fn remote() -> Remote<Fake> {
-        Remote::new(
-            Fake {
-                calls: StdMutex::new(vec![]),
-            },
-            CODE.into(),
-        )
-    }
-
-    fn auth() -> Option<&'static str> {
-        Some("Bearer K7Q2M9XD")
-    }
-
-    fn post(r: &Remote<Fake>, path: &str, body: &str) -> (u16, Value) {
-        r.handle("POST", path, LAN, auth(), body.as_bytes())
-    }
-
-    #[test]
-    fn empty_code_never_authorizes() {
-        let r = Remote::new(
-            Fake {
-                calls: StdMutex::new(vec![]),
-            },
-            String::new(),
-        );
-        assert_eq!(r.handle("GET", "/api/status", LAN, None, b"").0, 401);
-        assert_eq!(
-            r.handle("GET", "/api/status", LAN, Some("Bearer "), b"").0,
-            401
-        );
-    }
-
-    #[test]
-    fn status_needs_the_pairing_code() {
-        let r = remote();
-        assert_eq!(r.handle("GET", "/api/status", LAN, None, b"").0, 401);
-        assert_eq!(
-            r.handle("GET", "/api/status", LAN, Some("Bearer WRONGCOD"), b"")
-                .0,
-            401
-        );
-        assert_eq!(
-            r.handle("GET", "/api/status", LAN, Some("Bearer k7q2m9xd"), b""),
-            (200, json!({"version": 1, "phase": "ready"}))
-        );
-    }
-
-    #[test]
-    fn locks_out_after_five_wrong_codes() {
-        let r = remote();
-        for _ in 0..5 {
-            r.handle("GET", "/api/status", LAN, Some("Bearer WRONGCOD"), b"");
+        fn kill(&self) {
+            *self.kills.lock().unwrap() += 1;
         }
-        assert_eq!(r.handle("GET", "/api/status", LAN, auth(), b"").0, 429);
-    }
-
-    #[test]
-    fn only_local_addresses_connect() {
-        let r = remote();
-        assert_eq!(
-            r.handle("GET", "/api/status", "8.8.8.8", auth(), b"").0,
-            403
-        );
-        assert!(is_local_address("127.0.0.1"));
-        assert!(is_local_address("10.1.2.3"));
-        assert!(is_local_address("fd00::1"));
-        assert!(!is_local_address("2001:4860::1"));
-    }
-
-    #[test]
-    fn start_merges_and_clamps_settings() {
-        let r = remote();
-        let body = r#"{"request_id":"r1","text":"hello","settings":{"speed_ms":999999,"caps_mode":"uppercase","paste_mode":true}}"#;
-        assert_eq!(post(&r, "/api/start", body), (200, json!({"ok": true})));
-        let calls = r.host().calls.lock().unwrap().clone();
-        let (name, args) = &calls[0];
-        assert_eq!(name, "start");
-        assert_eq!(args["text"], "hello");
-        assert_eq!(args["settings"]["speed_ms"], 10_000);
-        assert_eq!(args["settings"]["caps_mode"], "uppercase");
-        assert_eq!(args["settings"]["paste_mode"], true);
-        assert_eq!(args["settings"]["delay_ms"], Settings::default().delay_ms);
-    }
-
-    #[test]
-    fn retried_start_types_once() {
-        let r = remote();
-        let body = r#"{"request_id":"r1","text":"hello"}"#;
-        post(&r, "/api/start", body);
-        assert_eq!(
-            post(&r, "/api/start", body),
-            (200, json!({"ok": true, "duplicate": true}))
-        );
-        assert_eq!(r.host().calls.lock().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn invalid_starts_are_rejected_without_a_command() {
-        let r = remote();
-        for body in [
-            r#"{"text":"   "}"#,
-            r#"{"text":"hi","settings":{"caps_mode":"shouting"}}"#,
-            r#"{"text":"hi","settings":{"speed_ms":"fast"}}"#,
-            r#"{"text":"hi","settings":{"speed_ms":5.5}}"#,
-            r#"{"text":"hi","settings":{"paste_mode":"yes"}}"#,
-            "not json",
-        ] {
-            assert_eq!(post(&r, "/api/start", body).0, 400, "{body}");
+        fn approve_device(&self, _name: &str, _ip: &str) -> bool {
+            true
         }
-        assert!(r.host().calls.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn oversized_text_is_rejected() {
-        let r = remote();
-        let body = format!(r#"{{"text":"{}"}}"#, "x".repeat(MAX_BODY_BYTES));
-        assert_eq!(post(&r, "/api/start", &body).0, 413);
-        assert!(r.host().calls.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn commands_and_unknown_paths() {
-        let r = remote();
-        assert_eq!(post(&r, "/api/pause", "").0, 200);
-        assert_eq!(post(&r, "/api/nope", "").0, 404);
-        assert_eq!(r.handle("GET", "/api/start", LAN, auth(), b"").0, 404);
-    }
-
-    #[test]
-    fn pair_uri_format() {
-        assert_eq!(
-            pair_uri("192.168.1.5", 8765, CODE),
-            "autotyper://pair?host=192.168.1.5&port=8765&code=K7Q2M9XD&v=1"
-        );
-    }
-
-    #[test]
-    fn code_uses_the_alphabet_and_length() {
-        let code = make_code();
-        assert_eq!(code.len(), CODE_LENGTH);
-        assert!(code.bytes().all(|b| CODE_ALPHABET.contains(&b)));
-    }
-
-    #[test]
-    fn standby_refuses_typing_even_for_a_repeated_request() {
-        let r = remote();
-        let body = r#"{"request_id":"r1","text":"hello"}"#;
-        assert_eq!(post(&r, "/api/start", body).0, 200);
-        r.set_arming(false, false);
-        assert_eq!(post(&r, "/api/start", body).0, 423); // not {"duplicate": true}
-        assert_eq!(post(&r, "/api/resume", "").0, 423);
-        assert_eq!(r.host().calls.lock().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn stopping_works_on_standby() {
-        let r = remote();
-        r.set_arming(false, true);
-        for path in ["/api/stop", "/api/pause", "/api/kill"] {
-            assert_eq!(post(&r, path, "").0, 200, "{path}");
+        fn device_enrolled(&self, _device: &Device) -> bool {
+            true
         }
-        let names: Vec<String> = r
-            .host()
+    }
+
+    fn commands() -> Commands<Fake> {
+        Commands::new(Fake::default())
+    }
+
+    fn names(c: &Commands<Fake>) -> Vec<String> {
+        c.host()
             .calls
             .lock()
             .unwrap()
             .iter()
             .map(|(n, _)| n.clone())
-            .collect();
-        assert_eq!(names, vec!["stop", "pause", "kill"]);
+            .collect()
     }
 
     #[test]
-    fn the_phone_cannot_re_arm_after_a_kill() {
-        let r = remote();
-        r.set_arming(false, true);
-        assert_eq!(post(&r, "/api/arm", r#"{"armed":true}"#).0, 403);
-        assert_eq!(post(&r, "/api/arm", r#"{"armed":false}"#).0, 200);
-        r.set_arming(false, false);
-        assert_eq!(post(&r, "/api/arm", r#"{"armed":true}"#).0, 200);
-        assert_eq!(post(&r, "/api/arm", r#"{}"#).0, 400);
-        let calls = r.host().calls.lock().unwrap().clone();
+    fn start_merges_and_clamps_settings() {
+        let c = commands();
+        let ack = c.handle(
+            "phone",
+            &json!({"type": "start", "request_id": "r1", "text": "hello",
+                    "settings": {"speed_ms": 999_999, "caps_mode": "uppercase", "start_delay_ms": 1500}}),
+        );
+        assert_eq!(ack, json!({"type": "ack", "ref": "r1", "ok": true}));
+        let calls = c.host().calls.lock().unwrap().clone();
+        assert_eq!(calls[0].1["settings"]["speed_ms"], 10_000);
+        assert_eq!(calls[0].1["settings"]["caps_mode"], "uppercase");
+        assert_eq!(calls[0].1["settings"]["start_delay_ms"], 1500);
+    }
+
+    #[test]
+    fn a_retried_start_types_once_per_device() {
+        let c = commands();
+        let start = json!({"type": "start", "request_id": "r1", "text": "hello"});
+        c.handle("phone", &start);
+        let again = c.handle("phone", &start);
+        assert_eq!(again["duplicate"], true);
+        c.handle("other phone", &start); // another device's ids are its own
+        assert_eq!(names(&c), vec!["start", "start"]);
+    }
+
+    #[test]
+    fn standby_refuses_typing_even_for_a_repeated_start() {
+        let c = commands();
+        let start = json!({"type": "start", "request_id": "r1", "text": "hello"});
+        c.handle("phone", &start);
+        c.set_arming(false, false);
+        let ack = c.handle("phone", &start);
         assert_eq!(
-            calls,
-            vec![
-                ("arm".to_string(), json!({"armed": false})),
-                ("arm".to_string(), json!({"armed": true})),
-            ]
+            (ack["ok"].clone(), ack["error"].clone()),
+            (json!(false), json!("standby"))
+        );
+        assert_eq!(
+            c.handle("phone", &json!({"type": "resume"}))["error"],
+            "standby"
         );
     }
 
     #[test]
-    fn start_accepts_the_start_delay() {
-        let r = remote();
-        let body =
-            r#"{"text":"hi","settings":{"start_delay_ms":1500,"start_delay_enabled":false}}"#;
-        assert_eq!(post(&r, "/api/start", body).0, 200);
-        let calls = r.host().calls.lock().unwrap().clone();
-        assert_eq!(calls[0].1["settings"]["start_delay_ms"], 1500);
-        assert_eq!(calls[0].1["settings"]["start_delay_enabled"], false);
-        let bad = r#"{"text":"hi","settings":{"start_delay_enabled":"no"}}"#;
-        assert_eq!(post(&r, "/api/start", bad).0, 400);
+    fn kill_stop_and_pause_always_work_and_kill_goes_straight_to_the_host() {
+        let c = commands();
+        c.set_arming(false, true);
+        for kind in ["stop", "pause", "kill"] {
+            assert_eq!(
+                c.handle("phone", &json!({"type": kind}))["ok"],
+                true,
+                "{kind}"
+            );
+        }
+        assert_eq!(names(&c), vec!["stop", "pause"]);
+        assert_eq!(*c.host().kills.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn the_phone_cannot_re_arm_after_a_kill() {
+        let c = commands();
+        c.set_arming(false, true);
+        assert_eq!(
+            c.handle("p", &json!({"type": "arm", "armed": true}))["error"],
+            "rearm_at_pc"
+        );
+        assert_eq!(
+            c.handle("p", &json!({"type": "arm", "armed": false}))["ok"],
+            true
+        );
+        c.set_arming(false, false);
+        assert_eq!(
+            c.handle("p", &json!({"type": "arm", "armed": true}))["ok"],
+            true
+        );
+        assert_eq!(c.handle("p", &json!({"type": "arm"}))["error"], "invalid");
+    }
+
+    #[test]
+    fn invalid_or_oversized_starts_never_reach_the_desktop() {
+        let c = commands();
+        for message in [
+            json!({"type": "start", "text": "   "}),
+            json!({"type": "start", "text": "hi", "settings": {"caps_mode": "shouting"}}),
+            json!({"type": "start", "text": "hi", "settings": {"speed_ms": "fast"}}),
+            json!({"type": "start", "text": "hi", "settings": {"speed_ms": 5.5}}),
+            json!({"type": "start", "text": "hi", "settings": {"paste_mode": "yes"}}),
+        ] {
+            assert_eq!(c.handle("p", &message)["error"], "invalid", "{message}");
+        }
+        let long = json!({"type": "start", "text": "x".repeat(MAX_TEXT_BYTES + 1)});
+        assert_eq!(c.handle("p", &long)["error"], "too_long");
+        assert!(names(&c).is_empty());
+    }
+
+    #[test]
+    fn ping_and_unknown_messages() {
+        let c = commands();
+        assert_eq!(
+            c.handle("p", &json!({"type": "ping"})),
+            json!({"type": "pong"})
+        );
+        assert_eq!(
+            c.handle("p", &json!({"type": "teleport"}))["error"],
+            "unsupported"
+        );
+    }
+
+    #[test]
+    fn only_local_addresses_are_allowed() {
+        assert!(is_local_address("127.0.0.1"));
+        assert!(is_local_address("192.168.1.20"));
+        assert!(is_local_address("::ffff:192.168.1.20"));
+        assert!(is_local_address("fd00::1"));
+        assert!(!is_local_address("8.8.8.8"));
+        assert!(!is_local_address("::ffff:8.8.8.8"));
+        assert!(!is_local_address("2001:4860::1"));
     }
 }
