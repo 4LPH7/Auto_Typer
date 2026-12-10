@@ -6,29 +6,32 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class PcClientTest {
+class PcModelsTest {
+    private val code = "0123456789ABCDEFGHJK"
+
     @Test
     fun readsTheDesktopQrCode() {
-        val pairing = Pairing.fromQr("autotyper://pair?host=192.168.1.5&port=8765&code=K7Q2M9XD&v=1")
-        assertEquals(Pairing("192.168.1.5", 8765, "K7Q2M9XD"), pairing)
+        val request = PairRequest.fromQr("autotyper://pair?v=2&host=192.168.1.5&port=8765&id=ab12&code=$code")
+        assertEquals(PairRequest("192.168.1.5", 8765, "ab12", code), request)
     }
 
     @Test
     fun ignoresOtherQrCodes() {
-        assertNull(Pairing.fromQr("https://example.com/pair?host=1.2.3.4&port=1&code=K7Q2M9XD"))
-        assertNull(Pairing.fromQr("autotyper://pair?host=192.168.1.5&port=8765&code=SHORT"))
-        assertNull(Pairing.fromQr("autotyper://pair?host=192.168.1.5&port=8765&code=K7Q2M9XD&v=2"))
-        assertNull(Pairing.fromQr("autotyper://pair?host=192.168.1.5&port=8765&code=K7Q2M9XD"))
+        assertNull(PairRequest.fromQr("https://example.com/pair?v=2&host=1.2.3.4&port=1&id=a&code=$code"))
+        assertNull(PairRequest.fromQr("autotyper://pair?v=2&host=192.168.1.5&port=8765&id=a&code=SHORT"))
+        assertNull(PairRequest.fromQr("autotyper://pair?host=192.168.1.5&port=8765&code=K7Q2M9XD&v=1"))
+        assertNull(PairRequest.fromQr("autotyper://pair?v=2&host=192.168.1.5&port=8765&code=$code")) // no id
     }
 
     @Test
     fun readsATypedAddressAndCode() {
         assertEquals(
-            Pairing("192.168.1.5", 8765, "K7Q2M9XD"),
-            Pairing.fromTyped(" 192.168.1.5:8765 ", "k7q2 m9xd"),
+            PairRequest("192.168.1.5", 8765, null, code),
+            PairRequest.fromTyped(" 192.168.1.5:8765 ", "01234-56789-abcde-fghjk"),
         )
-        assertEquals(Pairing.DEFAULT_PORT, Pairing.fromTyped("192.168.1.5", "K7Q2M9XD")?.port)
-        assertNull(Pairing.fromTyped("192.168.1.5:99999", "K7Q2M9XD"))
+        assertEquals(PairRequest.DEFAULT_PORT, PairRequest.fromTyped("192.168.1.5", code)?.port)
+        assertNull(PairRequest.fromTyped("192.168.1.5:99999", code))
+        assertNull(PairRequest.fromTyped("192.168.1.5", "K7Q2 M9XD")) // a v1 code
     }
 
     @Test

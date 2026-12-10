@@ -1,42 +1,47 @@
 package com.alph7.autotyper
 
+import com.alph7.autotyper.net.SecureChannel
 import org.json.JSONObject
-import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URLDecoder
 
-/** Where the PC is, and the code that lets this phone control it. */
-data class Pairing(val host: String, val port: Int, val code: String) {
+/**
+ * What pairing with a PC needs: where it is and the one-time code on its screen. [pcId] comes from
+ * the QR code; a typed pairing learns it from the PC and pins it after enrollment.
+ */
+data class PairRequest(val host: String, val port: Int, val pcId: String?, val code: String) {
     companion object {
         const val DEFAULT_PORT = 8765
-        const val PROTOCOL_VERSION = "1" // docs/remote-protocol.md; the PC sends it as `v=`
+        const val PROTOCOL_VERSION = "2" // docs/remote-protocol.md; the PC sends it as `v=`
 
-        /** Reads the desktop's QR code: `autotyper://pair?host=…&port=…&code=…&v=1`. */
-        fun fromQr(text: String): Pairing? {
+        /** Reads the desktop's QR code: `autotyper://pair?v=2&host=…&port=…&id=…&code=…`. */
+        fun fromQr(text: String): PairRequest? {
             val uri = runCatching { URI(text.trim()) }.getOrNull() ?: return null
             if (uri.scheme != "autotyper" || uri.host != "pair") return null
             val params = uri.rawQuery.orEmpty().split("&").mapNotNull { pair ->
                 val parts = pair.split("=", limit = 2)
-                if (parts.size == 2) parts[0] to parts[1] else null
+                if (parts.size == 2) parts[0] to URLDecoder.decode(parts[1], "UTF-8") else null
             }.toMap()
             if (params["v"] != PROTOCOL_VERSION) return null // a PC speaking another protocol
-            return of(params["host"], params["port"], params["code"])
+            val pcId = params["id"]?.takeIf { it.isNotBlank() } ?: return null
+            return of(params["host"], params["port"], pcId, params["code"])
         }
 
-        /** Reads what a person types: `192.168.1.5:8765` (port optional) and `K7Q2 M9XD`. */
-        fun fromTyped(address: String, code: String): Pairing? {
+        /** Reads what a person types: `192.168.1.5:8765` (port optional) and `XXXXX-XXXXX-XXXXX-XXXXX`. */
+        fun fromTyped(address: String, code: String): PairRequest? {
             val trimmed = address.trim()
             return if (":" in trimmed) {
-                of(trimmed.substringBeforeLast(":"), trimmed.substringAfterLast(":"), code)
+                of(trimmed.substringBeforeLast(":"), trimmed.substringAfterLast(":"), null, code)
             } else {
-                of(trimmed, DEFAULT_PORT.toString(), code)
+                of(trimmed, DEFAULT_PORT.toString(), null, code)
             }
         }
 
-        private fun of(host: String?, port: String?, code: String?): Pairing? {
+        private fun of(host: String?, port: String?, pcId: String?, code: String?): PairRequest? {
             val portNumber = port?.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-            val cleanCode = code.orEmpty().filter { it.isLetterOrDigit() }.uppercase()
-            if (host.isNullOrBlank() || cleanCode.length != 8) return null
-            return Pairing(host.trim(), portNumber, cleanCode)
+            val canonical = SecureChannel.canonicalCode(code.orEmpty()) ?: return null
+            if (host.isNullOrBlank()) return null
+            return PairRequest(host.trim(), portNumber, pcId, canonical)
         }
     }
 }
@@ -125,67 +130,5 @@ data class PcStatus(
     }
 }
 
-/** The PC answered but refused, e.g. a wrong code or typing already running. */
-class PcException(message: String) : Exception(message)
-
-/** Talks to the PC app over HTTP. Calls block; run them off the main thread. */
-class PcClient(private val pairing: Pairing) {
-    private val base = "http://${pairing.host}:${pairing.port}/api"
-
-    fun status(): PcStatus = PcStatus.fromJson(request("GET", "/status"))
-
-    fun start(requestId: String, text: String, settings: TypingSettings) {
-        val body = JSONObject()
-            .put("request_id", requestId)
-            .put("text", text)
-            .put("settings", settings.toJson())
-        request("POST", "/start", body)
-    }
-
-    fun pause() {
-        request("POST", "/pause")
-    }
-
-    fun resume() {
-        request("POST", "/resume")
-    }
-
-    fun stop() {
-        request("POST", "/stop")
-    }
-
-    /** Kill switch on the PC: stops typing at once and puts the PC on Standby. */
-    fun kill() {
-        request("POST", "/kill")
-    }
-
-    /** The PC's master switch. Arming after a kill is refused: only the PC can do that. */
-    fun arm(armed: Boolean) {
-        request("POST", "/arm", JSONObject().put("armed", armed))
-    }
-
-    private fun request(method: String, path: String, body: JSONObject? = null): JSONObject {
-        val connection = URI(base + path).toURL().openConnection() as HttpURLConnection
-        try {
-            connection.requestMethod = method
-            connection.connectTimeout = 3_000
-            connection.readTimeout = 8_000
-            connection.setRequestProperty("Authorization", "Bearer ${pairing.code}")
-            if (body != null) {
-                connection.doOutput = true
-                connection.setRequestProperty("Content-Type", "application/json")
-                connection.outputStream.use { it.write(body.toString().toByteArray()) }
-            }
-            val status = connection.responseCode
-            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-            val reply = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-            val json = runCatching { JSONObject(reply) }.getOrDefault(JSONObject())
-            if (status !in 200..299) {
-                throw PcException(json.optString("error").ifEmpty { "The PC answered $status." })
-            }
-            return json
-        } finally {
-            connection.disconnect()
-        }
-    }
-}
+/** The PC refused a command: [code] is the protocol error code, [message] says why. */
+class PcException(val code: String, message: String) : Exception(message)

@@ -24,7 +24,10 @@ object Keys {
     val STAGED = stringPreferencesKey("staged") // SnippetCodec JSON: clips waiting to be used or saved
     val TARGET = stringPreferencesKey("target") // "bluetooth" or "pc"
     val BT_ARMED = booleanPreferencesKey("bt_armed")
-    val PC_HOST = stringPreferencesKey("pc_host") // protocol v1 pairing, replaced in protocol v2
+    val PAIRED_PCS = stringPreferencesKey("paired_pcs") // PairedPcsCodec JSON; device keys Keystore-wrapped
+    val CURRENT_PC = stringPreferencesKey("current_pc") // pc id
+    // Protocol v1 pairing (plaintext code): read once to ask for re-pairing, then deleted.
+    val PC_HOST = stringPreferencesKey("pc_host")
     val PC_PORT = intPreferencesKey("pc_port")
     val PC_CODE = stringPreferencesKey("pc_code")
 }

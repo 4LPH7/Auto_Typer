@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -25,21 +26,26 @@ import androidx.compose.ui.unit.dp
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
-/** Pair this phone with a PC: scan its QR code, or type its address and code. */
+/** Pair this phone with a PC: scan its QR code, or type its address and code. [waiting]: the PC is asking its user. */
 @Composable
-fun PairPcForm(onPaired: (Pairing) -> Unit, onCancel: (() -> Unit)? = null) {
+fun PairPcForm(onPair: (PairRequest) -> Unit, waiting: Boolean, onCancel: (() -> Unit)? = null) {
     var address by rememberSaveable { mutableStateOf("") }
     var code by rememberSaveable { mutableStateOf("") }
     var problem by remember { mutableStateOf<String?>(null) }
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         val contents = result.contents ?: return@rememberLauncherForActivityResult
-        val pairing = Pairing.fromQr(contents)
-        if (pairing != null) onPaired(pairing) else problem = "That QR code isn't from Auto Typer."
+        val request = PairRequest.fromQr(contents)
+        if (request != null) onPair(request) else problem = "That QR code isn't from this version of Auto Typer."
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (waiting) {
+            Text("Allow this phone on your PC to finish pairing.")
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            return@Column
+        }
         Text(
-            "On the PC, click Phone and switch the remote on, then scan its code.",
+            "On the PC, click Phone, switch the remote on and choose Pair a new phone. Then scan its code.",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Button(
@@ -68,18 +74,18 @@ fun PairPcForm(onPaired: (Pairing) -> Unit, onCancel: (() -> Unit)? = null) {
             value = code,
             onValueChange = { code = it },
             label = { Text("Code") },
-            placeholder = { Text("K7Q2 M9XD") },
+            placeholder = { Text("XXXXX-XXXXX-XXXXX-XXXXX") },
             singleLine = true,
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedButton(
             onClick = {
-                val pairing = Pairing.fromTyped(address, code)
-                if (pairing != null) {
-                    onPaired(pairing)
+                val request = PairRequest.fromTyped(address, code)
+                if (request != null) {
+                    onPair(request)
                 } else {
-                    problem = "Enter the address and the 8-character code shown on your PC."
+                    problem = "Enter the address and the 20-character code shown on your PC."
                 }
             },
             modifier = Modifier.fillMaxWidth().height(52.dp),

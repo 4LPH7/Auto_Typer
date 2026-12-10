@@ -66,6 +66,7 @@ dependencies {
     implementation(libs.androidx.compose.material.icons.core)
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.zxing.android.embedded)
+    implementation(libs.okhttp) // the encrypted WebSocket to the PC
 
     testImplementation(libs.junit)
     testImplementation(libs.json) // the real org.json; Android's copy is stubbed in unit tests

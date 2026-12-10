@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.alph7.autotyper.net.LinkState
 
 const val TARGET_BLUETOOTH = "bluetooth"
 const val TARGET_PC = "pc"
@@ -89,23 +90,29 @@ fun RemoteTab(
 
 @Composable
 private fun PcRemote(model: RemoteViewModel, onOpenConnection: () -> Unit, onOptions: () -> Unit) {
-    val pairing = model.pairing
-    if (pairing == null) {
+    val pc = model.current
+    if (pc == null) {
         NotConnectedCard("No PC paired yet", "Pair your PC in Connection & Settings.", "Pair a PC", onOpenConnection)
         return
     }
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(pairing) {
-        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) { model.poll() }
+    LaunchedEffect(Unit) {
+        // Connected only while the remote is on screen: Android stops background sockets anyway.
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) { model.keepConnected() }
     }
     val status = model.status
     val colors = MaterialTheme.colorScheme
     when {
-        status == null && model.problem != null -> StatusPill("Offline", colors.surfaceVariant, colors.onSurfaceVariant)
-        status == null -> StatusPill("Connecting to ${pairing.host}…", colors.surfaceVariant, colors.onSurfaceVariant)
+        model.connection == LinkState.REPAIR_NEEDED ->
+            StatusPill("Re-pair needed", colors.errorContainer, colors.onErrorContainer)
+        model.connection == LinkState.LOCKED_OUT ->
+            StatusPill("Locked out for a minute", colors.errorContainer, colors.onErrorContainer)
+        status == null && model.connection == LinkState.OFFLINE ->
+            StatusPill("Offline", colors.surfaceVariant, colors.onSurfaceVariant)
+        status == null -> StatusPill("Connecting to ${pc.host}…", colors.surfaceVariant, colors.onSurfaceVariant)
         status.killLock -> StatusPill("Standby · killed", colors.errorContainer, colors.onErrorContainer)
         !status.armed -> StatusPill("Standby", colors.tertiaryContainer, colors.onTertiaryContainer)
-        else -> StatusPill("Connected to ${pairing.host}", colors.primaryContainer, colors.onPrimaryContainer)
+        else -> StatusPill("Connected · encrypted", colors.primaryContainer, colors.onPrimaryContainer)
     }
     SwitchRow(
         label = "Enabled",
