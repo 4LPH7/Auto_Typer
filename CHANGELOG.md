@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.0.0 — 2026-12-10
 
 ### Changed
 - **Phone remote protocol v2: encrypted, with paired phones.** The phone and PC now talk over one

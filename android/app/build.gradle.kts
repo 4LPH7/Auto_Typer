@@ -17,8 +17,8 @@ android {
         applicationId = "com.alph7.autotyper"
         minSdk = 28 // BluetoothHidDevice, the Bluetooth keyboard role, starts at API 28
         targetSdk = 36 // 37 would need the ACCESS_LOCAL_NETWORK runtime permission
-        versionCode = 3
-        versionName = "2.3.0"
+        versionCode = 4
+        versionName = "3.0.0"
     }
 
     signingConfigs {
