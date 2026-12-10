@@ -29,6 +29,9 @@ or to any third party.
   never sent automatically.
 - **Finding your PC:** the app listens for your PC's announcement on the local network (mDNS). The PC announces only
   the name you give it and a random id, never your computer's name.
+- **Updates:** the Google Play version asks Google Play whether an update exists. The version from GitHub asks
+  GitHub (api.github.com) for the latest release at startup and, only when you tap Update, downloads it from GitHub.
+  These requests carry the app's version and nothing about you or your text.
 
 ## Permissions
 
@@ -36,6 +39,7 @@ or to any third party.
 - **Notifications and foreground service:** to keep a typing session running with the screen off and to show
   Pause and Stop buttons.
 - **Internet and network state:** to reach the desktop app on your Wi-Fi and to reconnect when Wi-Fi returns.
+- **Install packages (GitHub version only):** to install an update you chose; Android still asks you to confirm.
 - **Camera (only when you tap "Scan QR code"):** to read the pairing code shown by the desktop app. Images are not stored or sent.
 
 ## Children

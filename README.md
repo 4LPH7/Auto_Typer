@@ -111,6 +111,17 @@ build_exe.bat
 # -> dist\AutoTyper.exe
 ```
 
+## Updates
+
+Both apps check the latest GitHub release at startup (turn off with `check_updates` in settings on the PC).
+
+- **Windows:** an **Update to X** button appears. It downloads the new `AutoTyper.exe` next to the running one,
+  checks it against the release's `SHA256SUMS.txt`, swaps it in and restarts. The old exe is deleted on the next
+  start; nothing else is written.
+- **Android (GitHub APK):** an update banner appears. **Update** streams the APK straight into Android's installer
+  (no file is saved), checks the same checksum, and Android asks you to confirm. Your data is kept.
+- **Android (Google Play):** Play's own in-app update screen.
+
 ## Development
 
 Install the development tools, then run the checks CI runs:

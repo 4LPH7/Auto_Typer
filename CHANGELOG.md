@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Self-update. The Windows exe shows an **Update** button when a newer release exists, downloads it, verifies it
+  against the release's `SHA256SUMS.txt`, swaps it in and restarts, leaving no old copy or temp files behind
+  (setting `check_updates`).
+- Android now comes in two builds: **github** (the release APK) installs its own updates through Android's
+  package installer after the same checksum check; **play** (the store bundle) uses Google Play in-app updates.
+- Releases publish `SHA256SUMS.txt`.
+
 ## 3.0.0 — 2026-12-10
 
 ### Changed
