@@ -50,6 +50,9 @@ data class TypingSettings(
     val capsMode: String = "as_is",
     val pasteMode: Boolean = false,
     val focusGuard: Boolean = true,
+    /** Countdown before typing, 0–30 000 ms; [startDelayEnabled] false starts at once. */
+    val startDelayMs: Int = 3_000,
+    val startDelayEnabled: Boolean = true,
 ) {
     /** The same limits the PC applies: out-of-range values are pulled into range. */
     fun clamped() = copy(
@@ -57,7 +60,11 @@ data class TypingSettings(
         delayMs = delayMs.coerceIn(0, 10_000),
         loopCount = loopCount.coerceIn(0, 10_000),
         jitterPct = jitterPct.coerceIn(0, 100),
+        startDelayMs = startDelayMs.coerceIn(0, 30_000),
     )
+
+    /** The delay to wait before typing, in ms: 0 when the countdown is switched off. */
+    val effectiveStartDelayMs: Int get() = if (startDelayEnabled) startDelayMs.coerceIn(0, 30_000) else 0
 
     fun toJson(): JSONObject = JSONObject()
         .put("speed_ms", speedMs)
@@ -67,6 +74,8 @@ data class TypingSettings(
         .put("caps_mode", capsMode)
         .put("paste_mode", pasteMode)
         .put("focus_guard", focusGuard)
+        .put("start_delay_ms", startDelayMs)
+        .put("start_delay_enabled", startDelayEnabled)
 
     companion object {
         fun fromJson(json: JSONObject) = TypingSettings(
@@ -77,6 +86,8 @@ data class TypingSettings(
             capsMode = json.optString("caps_mode", "as_is"),
             pasteMode = json.optBoolean("paste_mode", false),
             focusGuard = json.optBoolean("focus_guard", true),
+            startDelayMs = json.optInt("start_delay_ms", 3_000),
+            startDelayEnabled = json.optBoolean("start_delay_enabled", true),
         )
     }
 }
@@ -89,6 +100,10 @@ data class PcStatus(
     val done: Int,
     val total: Int,
     val settings: TypingSettings,
+    /** The PC's master switch; false = Standby. */
+    val armed: Boolean = true,
+    /** The kill switch fired: only the PC can switch typing back on. */
+    val killLock: Boolean = false,
 ) {
     val running: Boolean get() = phase in RUNNING_PHASES
     val paused: Boolean get() = phase == "paused"
@@ -104,6 +119,8 @@ data class PcStatus(
             done = json.optInt("done"),
             total = json.optInt("total"),
             settings = TypingSettings.fromJson(json.optJSONObject("settings") ?: JSONObject()),
+            armed = json.optBoolean("armed", true),
+            killLock = json.optBoolean("kill_lock", false),
         )
     }
 }
@@ -135,6 +152,16 @@ class PcClient(private val pairing: Pairing) {
 
     fun stop() {
         request("POST", "/stop")
+    }
+
+    /** Kill switch on the PC: stops typing at once and puts the PC on Standby. */
+    fun kill() {
+        request("POST", "/kill")
+    }
+
+    /** The PC's master switch. Arming after a kill is refused: only the PC can do that. */
+    fun arm(armed: Boolean) {
+        request("POST", "/arm", JSONObject().put("armed", armed))
     }
 
     private fun request(method: String, path: String, body: JSONObject? = null): JSONObject {

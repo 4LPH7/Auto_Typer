@@ -8,10 +8,11 @@ import kotlin.random.Random
  * Something that can type a chunk of text, then press [keys].
  *
  * Each key is a canonical key name (`enter`, `f5`) or a combo such as `ctrl+shift+s`.
- * [intervalSeconds] is the pause after each keystroke.
+ * [intervalSeconds] is the pause after each keystroke. The writer checks [cancelled] before every
+ * keystroke and during each pause, so a stop or kill lands within one keystroke, not after the chunk.
  */
 fun interface KeyWriter {
-    fun write(text: String, keys: List<String>, intervalSeconds: Double)
+    fun write(text: String, keys: List<String>, intervalSeconds: Double, cancelled: () -> Boolean)
 }
 
 /** Sleeps for [seconds] but returns early once [stopped] is true. Tests replace it. */
@@ -59,16 +60,24 @@ class TypingEngine(
     private val clock: () -> Double = { System.nanoTime() / 1e9 },
 ) {
     @Volatile private var stopped = false
+    @Volatile private var killed = false
     @Volatile private var paused = false
-    @Volatile private var resumeCountdown = 0
+    @Volatile private var resumeCountdownMs = 0
 
     val isPaused: Boolean get() = paused
     val isStopped: Boolean get() = stopped
+    val isKilled: Boolean get() = killed
 
-    /** Requests the run to end; interrupts a countdown, a pause or a wait. */
+    /** Requests the run to end; interrupts a countdown, a pause, a wait and a chunk being typed. */
     fun stop() {
         stopped = true
         paused = true // wakes a paused run so it can see the stop
+    }
+
+    /** The kill switch: a stop that records that the kill switch ended the run. */
+    fun kill() {
+        killed = true
+        stop()
     }
 
     fun pause() {
@@ -78,12 +87,15 @@ class TypingEngine(
     /** Continues after a pause, counting down [countdownSeconds] first. Does nothing once stopped. */
     fun resume(countdownSeconds: Int = 0) {
         if (stopped) return
-        resumeCountdown = countdownSeconds
+        resumeCountdownMs = countdownSeconds * 1_000
         paused = false
     }
 
-    /** Types [text] with [settings], then calls [TypingListener.onComplete]. */
-    fun run(text: String, settings: TypingSettings, countdownSeconds: Int = DEFAULT_COUNTDOWN_S) {
+    /**
+     * Types [text] with [settings], then calls [TypingListener.onComplete]. Each repeat starts after
+     * [countdownMs] milliseconds (0 = at once); the countdown reports whole seconds left.
+     */
+    fun run(text: String, settings: TypingSettings, countdownMs: Int = DEFAULT_COUNTDOWN_MS) {
         val clamped = settings.clamped()
         val started = clock()
         val tokens = tokenize(applyCapsMode(text, clamped.capsMode))
@@ -93,14 +105,14 @@ class TypingEngine(
         var iteration = 0
         while (iteration < loops) {
             iteration++
-            if (!runOnce(tokens, total, clamped, countdownSeconds)) break
+            if (!runOnce(tokens, total, clamped, countdownMs)) break
         }
         listener.onComplete(clock() - started, if (stopped) iteration else loops)
     }
 
     /** Types the token list once. Returns false if stopped. */
-    private fun runOnce(tokens: List<Token>, total: Int, settings: TypingSettings, countdownSeconds: Int): Boolean {
-        countdown(countdownSeconds)
+    private fun runOnce(tokens: List<Token>, total: Int, settings: TypingSettings, countdownMs: Int): Boolean {
+        countdown(countdownMs)
         if (stopped) return false
 
         var done = 0
@@ -108,7 +120,8 @@ class TypingEngine(
             val chunk = materialize(batch)
             val sends = chunk.text.isNotEmpty() || chunk.keys.isNotEmpty()
             if (!checkpoint(sends)) return false
-            if (sends) writer.write(chunk.text, chunk.keys, interval(settings))
+            if (sends) writer.write(chunk.text, chunk.keys, interval(settings)) { stopped }
+            if (stopped) return false
             done += chunk.width
             listener.onProgress(done, total)
             if (chunk.pauseSeconds > 0) wait(chunk.pauseSeconds)
@@ -151,11 +164,19 @@ class TypingEngine(
         return Chunk(text.toString(), keys, pause, width)
     }
 
-    private fun countdown(seconds: Int) {
-        for (remaining in seconds downTo 1) {
+    /**
+     * Counts down [ms] milliseconds, reporting whole seconds left (rounded up). A fractional delay
+     * waits its fraction first: 1.5 s shows 2 for half a second, then 1.
+     */
+    private fun countdown(ms: Int) {
+        var remaining = maxOf(ms, 0)
+        while (remaining > 0) {
             if (stopped) return
-            listener.onCountdown(remaining)
-            wait(1.0)
+            val shown = (remaining + 999) / 1_000
+            listener.onCountdown(shown)
+            val step = remaining - (shown - 1) * 1_000
+            wait(step / 1000.0)
+            remaining -= step
         }
     }
 
@@ -171,10 +192,10 @@ class TypingEngine(
     /** Blocks while paused, then counts down if a resume asked for it. Returns false if stopped. */
     private fun checkpoint(sends: Boolean): Boolean {
         if (!waitIfPaused()) return false
-        if (sends && resumeCountdown > 0) {
-            val seconds = resumeCountdown
-            resumeCountdown = 0
-            countdown(seconds)
+        if (sends && resumeCountdownMs > 0) {
+            val ms = resumeCountdownMs
+            resumeCountdownMs = 0
+            countdown(ms)
             if (stopped) return false
         }
         return true
@@ -193,7 +214,8 @@ class TypingEngine(
     }
 
     companion object {
-        const val DEFAULT_COUNTDOWN_S = 3
+        const val DEFAULT_COUNTDOWN_MS = 3_000
+        const val MAX_COUNTDOWN_MS = 30_000
         private const val TOKENS_PER_CHUNK = 8
         private const val INFINITE_LOOPS = 1_000_000_000
         private const val PAUSE_POLL_S = 0.05
