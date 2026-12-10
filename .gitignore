@@ -16,3 +16,6 @@ venv/
 # Tooling
 .pytest_cache/
 .claude-flow/
+
+# A local Python runtime, never part of the repo
+Python/

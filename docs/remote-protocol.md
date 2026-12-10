@@ -1,43 +1,106 @@
-# Phone remote protocol (v1)
+# Phone remote protocol (v2)
 
-The contract between the PC app (`auto_typer/remote.py`) and the Android app
-(`android/.../PcClient.kt`). The PC types; the phone only sends text, settings and commands.
+The contract between the PC app (Rust core: `rust/core/src/{crypto,protocol,pairing,server,remote}.rs`,
+Python shim `auto_typer/remote.py`) and the Android app (`android/.../net/SecureChannel.kt`,
+`net/PcLink.kt`). The PC types; the phone only sends text, settings and commands.
 
-## Pairing
+v2 replaces v1 (plain HTTP with an 8-character bearer code). v1 is gone: a v1 phone must pair again.
 
-On the PC, **Phone → On** starts a small HTTP server on the local network (port 8765, or a free
-port if that one is taken) and shows a QR code holding:
+## Overview
 
-```
-autotyper://pair?host=192.168.1.5&port=8765&code=K7Q2M9XD&v=1
-```
+- One WebSocket per phone: `ws://<pc>:<port>/v2` (default port 8765; only the `/v2` path upgrades).
+- Two cleartext handshake messages (`hello`, `challenge`); everything after them is an encrypted
+  binary frame.
+- Keys come from a long-term secret (a paired device key, or the one-time pairing code) **and** a
+  fresh P-256 ECDH exchange, so recorded sessions stay unreadable even if a key leaks later.
+- The PC accepts only private/local addresses (including IPv4-mapped IPv6).
 
-The code is 8 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` and changes every time the remote
-is switched on. Every request carries it:
+## Identifiers and codes
 
-```
-Authorization: Bearer K7Q2M9XD
-```
+- `pc_id`: 16 random bytes, lowercase hex, made once and kept in `devices.json`.
+- Pairing code: 20 characters of Crockford base32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`, about 100 bits),
+  shown as `XXXXX-XXXXX-XXXXX-XXXXX`. One code is open at a time, for 10 minutes.
+- Canonical form (both sides): drop `-` and spaces, uppercase, `I`/`L` → `1`, `O` → `0`; it must then
+  be 20 alphabet characters.
+- `enroll_secret = HKDF-SHA256(ikm = ASCII(canonical code), salt = "autotyper-enroll-v2", info = "", L = 32)`.
+- QR code: `autotyper://pair?v=2&host=<ip>&port=<port>&id=<pc_id>&code=<canonical>` (values URL-encoded).
 
-## Calls
+## Handshake
 
-All bodies and replies are JSON.
+1. Phone → PC, text:
+   `{"v": 2, "mode": "device" | "enroll", "tag": "…", "cn": "<b64>", "cpub": "<b64>"}`
+   - `cn`: 32 random bytes. `cpub`: an ephemeral P-256 public key, SEC1 uncompressed (65 bytes).
+   - `tag`: `"enroll"` when pairing; otherwise `hex(HMAC-SHA256(device_key, cn)[0..16])`. It changes
+     every session, so a listener can't link a phone's sessions. The PC checks it against every
+     paired key in constant time.
+2. PC → phone, text: `{"type": "challenge", "v": 2, "pc_id": "…", "sn": "<b64>", "spub": "<b64>"}`,
+   or `{"type": "reject", "code": "…"}` followed by a close (see [Close codes](#close-codes)).
+   The phone checks `pc_id` against the one it paired with (or the QR code's).
+3. Both sides compute:
+   - `ecdh` = P-256 ECDH(ephemeral keys), the x coordinate (32 bytes).
+   - `th = SHA-256("at2" ‖ for each field: u16 BE length ‖ bytes)` over
+     `[v as decimal text, mode, tag, cn, cpub, pc_id, sn, spub]` (raw bytes, strings as UTF-8, never JSON).
+   - `secret` = the device key, or `enroll_secret`.
+   - `k_c2s = HKDF-SHA256(ikm = secret ‖ ecdh, salt = cn ‖ sn, info = "at2 c2s" ‖ th, L = 32)`,
+     `k_s2c` the same with `"at2 s2c"`. Direction labels stop reflection; `th` binds every cleartext
+     field (no downgrade, no substitution).
+4. Key confirmation before any text: phone frame 0 is `{"type": "auth", "device_name": "…"}`; PC frame 0 is
+   `welcome` (device mode) or the enrollment answer. The phone sends nothing else before `welcome`.
 
-| Call | Body | Reply |
+## Frames
+
+A binary WebSocket message: `counter (u64 BE) ‖ AES-256-GCM(k_dir, nonce = 0x00000000 ‖ counter,
+aad = "at2" ‖ counter, UTF-8 JSON)`. Each direction counts from 0 and the receiver accepts **only**
+the next counter; anything else (a replay, reorder, gap or bad tag) closes the connection.
+
+Shared test vectors live in `rust/core/src/crypto.rs` (`shared_vectors_match_python_and_kotlin`),
+`android/.../SecureChannelTest.kt` and come from the independent client `tests/v2_client.py`.
+
+## Pairing (enrollment)
+
+1. On the PC: **Phone → On → Pair a new phone** opens a code and shows it with the QR code.
+2. The phone sends `hello` with `mode: "enroll"`, then a sealed `auth`. A wrong code fails the first
+   frame (close 4401) and counts towards the lockout; the code itself is not used up.
+3. The PC asks its user: *Allow "<device_name>" (<ip>) to control typing on this PC?* (up to 120 s;
+   the phone waits up to 130 s, without WebSocket pings, since the PC doesn't read while it asks).
+4. Allowed: the PC makes a `device_id` and a 32-byte device key, **saves** it (DPAPI-encrypted in
+   `%APPDATA%/AutoTyper/devices.json`), then replies
+   `{"type": "enrolled", "device_id": "…", "device_key": "<b64>", "pc_id": "…"}` and closes. A retry
+   with the same code before the phone's first login gets the same key.
+   Refused: `{"type": "denied", "reason": "denied" | "busy" | "save_failed"}`; a denial or a timeout
+   closes the code.
+5. The phone wraps the key with an Android Keystore AES-GCM key, saves it, then connects in device
+   mode. The first login spends the code.
+
+Unpairing on the PC removes the key and closes that phone's open session at once. Unpairing on the
+phone only forgets the PC there.
+
+## Messages (inside frames)
+
+Phone → PC. Every command carries a `request_id` (any string); its `ack` has the same value in `ref`.
+
+| Type | Fields | Notes |
 | --- | --- | --- |
-| `GET /api/status` | none | the status object below |
-| `POST /api/start` | `{"request_id": "…", "text": "…", "settings": {…}}` | `{"ok": true}` |
-| `POST /api/pause` | none | `{"ok": true}` |
-| `POST /api/resume` | none | `{"ok": true}` |
-| `POST /api/stop` | none | `{"ok": true}` |
-| `POST /api/kill` | none | `{"ok": true}` |
-| `POST /api/arm` | `{"armed": true}` or `{"armed": false}` | `{"ok": true}` |
+| `start` | `text`, `settings?` | text up to 256 KiB of UTF-8 |
+| `pause`, `resume`, `stop` | | |
+| `kill` | | runs on the PC at once, not queued behind its window |
+| `arm` | `armed` (bool) | |
+| `ping` | | answered with `{"type": "pong"}`; send every 15 s |
+
+PC → phone:
+
+| Type | Fields |
+| --- | --- |
+| `welcome` | `armed`, `kill_lock`, `status` |
+| `ack` | `ref`, `ok`, `error?`, `message?`, `duplicate?` |
+| `status` | `status` (pushed on change, at most every 100 ms) |
+| `pong` | |
 
 Status object:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "phase": "typing",
   "title": "Typing",
   "detail": "58 of 149 keystrokes  ·  2.4 s  ·  Esc stops",
@@ -54,52 +117,57 @@ Status object:
 ```
 
 `phase` is one of `ready`, `empty`, `countdown`, `typing`, `paused`, `done`, `stopped`, `standby`,
-`killed`.
-`start_delay_ms` is the countdown before typing, 0–30000 ms; `start_delay_enabled: false` starts
-typing at once.
-`caps_mode` is one of `as_is`, `uppercase`, `lowercase`, `sentence_case`.
-`paste_mode` puts the text on the PC's clipboard and presses Ctrl+V instead of typing it.
-`focus_guard` pauses typing if the PC's active window changes; `resume` continues into whichever
-window is active then. Both are booleans and were added after v1 shipped; older phones never send
-them and older PCs ignore them.
+`killed`. `caps_mode` is one of `as_is`, `uppercase`, `lowercase`, `sentence_case`.
 
 ### Start
 
-- `settings` is optional, and so is each field in it; missing fields keep the PC's current values.
-  Values are clamped to the PC's limits (for example `speed_ms` to 0–10000).
-- `request_id` makes retries safe: a start with the same id as the last accepted one is not typed
-  again and replies `{"ok": true, "duplicate": true}`. Send a new id for each new start.
-- The PC shows the phone's text and settings in its own window before typing, after its usual
-  countdown, into whichever window is active.
+- `settings` is optional, and so is each field in it; missing fields keep the PC's values. Values are
+  clamped to the PC's limits (for example `speed_ms` to 0–10000, `start_delay_ms` to 0–30000).
+- The PC remembers the last 16 `request_id`s per phone: a repeat isn't run again and its ack carries
+  `"duplicate": true`. Reuse the id only to retry the same start.
 
 ### Master switch and kill switch
 
-`armed` is the PC's master switch. On Standby (`armed: false`) `start` and `resume` are refused
-with 423, even a repeated `request_id`. `pause`, `stop`, `kill` and `arm {"armed": false}` always
-work.
+`armed` is the PC's master switch. On Standby, `start` and `resume` get `standby`, checked before the
+duplicate shortcut. `pause`, `stop`, `kill` and `arm {"armed": false}` always work. `kill` stops at
+once, releases held keys and puts the PC on Standby with `kill_lock: true`; then `arm {"armed": true}`
+from a phone gets `rearm_at_pc`: only the PC re-arms after a kill.
 
-`kill` stops typing at once, releases any keys the PC is holding, and puts the PC on Standby with
-`kill_lock: true`. While `kill_lock` is set, `arm {"armed": true}` from the phone is refused with
-403: only the PC can re-arm after a kill. Without a kill lock the phone may switch Standby off again.
+## Errors (`ack.error`)
 
-## Errors
-
-Errors reply `{"error": "…"}` with:
-
-| Status | When |
+| Code | When |
 | --- | --- |
-| 400 | invalid JSON, empty text, a wrong type (booleans must be `true`/`false`), or an unknown `caps_mode` |
-| 401 | missing or wrong code |
-| 403 | the phone isn't on a private (local) network address, or it tried to re-arm after a kill |
-| 404 | unknown path |
-| 409 | `start` while typing is already running |
-| 413 | body over 256 KB |
-| 423 | `start` or `resume` while the PC is on Standby |
-| 429 | 5 wrong codes from one address within 60 s; wait a minute |
-| 503 | the PC app didn't answer in time |
+| `invalid` | bad JSON, empty text, a wrong type, an unknown `caps_mode` |
+| `too_long` | text over 256 KiB |
+| `running` | `start` while typing |
+| `standby` | `start`/`resume` on Standby |
+| `rearm_at_pc` | `arm true` after a kill |
+| `busy` | the PC app is busy or didn't answer in time |
+| `unsupported` | an unknown message type |
+| `error` | anything else (`message` says what) |
+
+## Close codes
+
+| Code | Meaning | Phone does |
+| --- | --- | --- |
+| 4401 + `reject unknown_device` | no paired device matches | stop retrying, show "Re-pair needed" |
+| 4401 (no reject) | auth frame failed: wrong code, or a key the PC doesn't hold | enrolling: "wrong code"; device: re-pair |
+| 4410 + `reject enroll_expired` | no open code, or it expired | ask for a new code |
+| 4429 + `reject locked_out` | 5 auth failures from this address in 60 s | wait a minute |
+| 4400 | bad hello, bad frame, unexpected message | reconnect |
+| 4408 | handshake took over 5 s, or 45 s without an authenticated frame | reconnect |
+| 1001 | the PC remote is switching off | reconnect with backoff |
+
+## Limits
+
+5 s handshake deadline; at most 2 unauthenticated connections per address and 8 in total; one
+session per device (a new login replaces the old one); messages up to 320 KiB; lockout after 5
+failed authentications per address in 60 s (only real auth failures count, not dropped
+connections or unknown devices).
 
 ## Security notes
 
-The server is off by default and listens only while switched on. Requests travel as plain HTTP on
-the local network, so use it on a network you trust; anyone who can watch that Wi-Fi could read the
-code. Pressing Esc on the PC always stops typing.
+The server is off by default; **Start the remote with Auto Typer** (`remote_enabled`) keeps it on so
+paired phones reconnect. Only `hello` and `challenge` are readable on the network (random nonces,
+ephemeral keys, a per-session tag and the PC id). Pressing Esc on the PC always stops typing, and the
+kill hotkey (Ctrl+Alt+Backspace by default) works whatever the phone does.

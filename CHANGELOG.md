@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed
+- **Phone remote protocol v2: encrypted, with paired phones.** The phone and PC now talk over one
+  WebSocket, and everything after the handshake is AES-256-GCM encrypted with fresh keys each
+  session (P-256 key exchange). Pair once with a 20-character code or QR code, approve the phone on
+  the PC, and it reconnects by itself. Paired phones are listed in the Phone dialog, where you can
+  unpair them; their keys are protected with Windows DPAPI on the PC and the Android Keystore on the
+  phone. Status is pushed to the phone instead of polled. **Phones paired with an earlier version
+  must pair again**; the old plain-HTTP protocol is gone.
+- The phone remote can start with Auto Typer, so paired phones reconnect after a restart.
+
 ### Added
 - **Android: Material 3 redesign.** Remote / Snippets / Connection tabs, Dynamic Color on Android
   12+, a live progress card, settings in a bottom sheet, and a Kill switch (also in the

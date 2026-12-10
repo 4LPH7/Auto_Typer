@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -12,32 +13,39 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.alph7.autotyper.data.AppStore
 import com.alph7.autotyper.data.Keys
+import com.alph7.autotyper.data.PairedPc
 import com.alph7.autotyper.data.appDataStore
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
+import com.alph7.autotyper.net.EnrollResult
+import com.alph7.autotyper.net.LinkState
+import com.alph7.autotyper.net.PcLink
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import java.io.IOException
 import java.util.UUID
 
-/** Holds the pairing, polls the PC while the remote is visible, and sends commands. */
+/** The paired PCs, the live link to the one in use, and the commands sent to it. */
 class RemoteViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as AutoTyperApp
+    private val link = app.pcLink
+    private val pcs = app.pairedPcs
     private val store = AppStore(application.appDataStore)
-    private var client: PcClient? = null
-    private var settingsLoaded = false // take the PC's settings once per pairing
+    private var settingsLoadedFor: String? = null // take each PC's settings once
     private var pendingStartId: String? = null // reused if a start has to be retried
-    private val wakeUp = Channel<Unit>(Channel.CONFLATED) // a Wi-Fi change or a command polls at once
     private val connectivity = application.getSystemService(ConnectivityManager::class.java)
     private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            wakeUp.trySend(Unit)
+            link.nudge()
         }
     }
 
-    var pairing by mutableStateOf<Pairing?>(null)
+    var paired by mutableStateOf<List<PairedPc>>(emptyList())
+        private set
+    var current by mutableStateOf<PairedPc?>(null)
         private set
     var status by mutableStateOf<PcStatus?>(null)
+        private set
+    var connection by mutableStateOf(LinkState.IDLE)
         private set
     var problem by mutableStateOf<String?>(null)
         private set
@@ -45,49 +53,84 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         private set
     var settings by mutableStateOf(TypingSettings())
         private set
-    var changingPc by mutableStateOf(false) // true while the pairing form is open again
+    var pairingFormOpen by mutableStateOf(false)
+        private set
+    var waitingForApproval by mutableStateOf(false)
         private set
 
     init {
         viewModelScope.launch {
-            val saved = store.snapshot()
-            val host = saved[Keys.PC_HOST]
-            val code = saved[Keys.PC_CODE]
-            if (host != null && code != null && pairing == null) {
-                usePairing(Pairing(host, saved[Keys.PC_PORT] ?: Pairing.DEFAULT_PORT, code))
+            reload()
+            askToRepairLegacyPairing()
+        }
+        viewModelScope.launch {
+            link.status.collect { latest ->
+                status = latest
+                val pcId = current?.pcId
+                if (latest != null && pcId != null && settingsLoadedFor != pcId) {
+                    settings = latest.settings
+                    settingsLoadedFor = pcId
+                }
             }
         }
+        viewModelScope.launch { link.state.collect { connection = it } }
         connectivity.registerNetworkCallback(
             NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(),
             wifiCallback,
         )
     }
 
-    fun pair(newPairing: Pairing) {
-        viewModelScope.launch {
-            store.put(Keys.PC_HOST, newPairing.host)
-            store.put(Keys.PC_PORT, newPairing.port)
-            store.put(Keys.PC_CODE, newPairing.code)
+    /** Stay connected while the caller runs (the remote is on screen); cancel to let go. */
+    suspend fun keepConnected() {
+        link.acquire()
+        try {
+            awaitCancellation()
+        } finally {
+            link.release()
         }
-        changingPc = false
-        usePairing(newPairing)
     }
 
-    /** Forget this PC. */
-    fun unpair() {
-        viewModelScope.launch { store.remove(Keys.PC_HOST, Keys.PC_PORT, Keys.PC_CODE) }
-        pairing = null
-        client = null
-        status = null
+    /** Pair with a PC: it asks its user, then this phone saves the key before using it. */
+    fun pair(request: PairRequest) {
+        if (waitingForApproval) return
+        waitingForApproval = true
         problem = null
+        viewModelScope.launch {
+            when (val result = PcLink.enroll(request, Build.MODEL ?: "Android phone")) {
+                is EnrollResult.Paired -> try {
+                    pcs.save(result.pc)
+                    pairingFormOpen = false
+                    reload()
+                } catch (e: Exception) { // the Keystore or storage failed: the same code may be retried
+                    problem = "Couldn't save the pairing on this phone. Try again."
+                }
+                is EnrollResult.Failed -> problem = result.message
+            }
+            waitingForApproval = false
+        }
     }
 
-    fun startChangingPc() {
-        changingPc = true
+    fun usePc(pcId: String) {
+        viewModelScope.launch {
+            pcs.use(pcId)
+            reload()
+        }
     }
 
-    fun cancelChangingPc() {
-        changingPc = false
+    /** Forget a PC on this phone. To stop it accepting this phone too, unpair it on the PC. */
+    fun unpair(pcId: String) {
+        viewModelScope.launch {
+            pcs.remove(pcId)
+            reload()
+        }
+    }
+
+    fun openPairingForm() {
+        pairingFormOpen = true
+    }
+
+    fun closePairingForm() {
+        pairingFormOpen = false
     }
 
     fun updateText(value: String) {
@@ -104,80 +147,69 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         problem = null
     }
 
-    /** Polls until cancelled: fast while typing, slower when idle or unreachable. */
-    suspend fun poll() {
-        while (true) {
-            val current = client ?: return
-            val wait = try {
-                val latest = withContext(Dispatchers.IO) { current.status() }
-                status = latest
-                if (!settingsLoaded) {
-                    settings = latest.settings
-                    settingsLoaded = true
-                }
-                if (latest.running) 250L else 1_000L
-            } catch (e: PcException) {
-                problem = e.message
-                2_000L
-            } catch (e: IOException) {
-                status = null
-                problem = UNREACHABLE
-                2_000L
-            }
-            withTimeoutOrNull(wait) { wakeUp.receive() }
-        }
-    }
-
     fun start() {
         val id = pendingStartId ?: UUID.randomUUID().toString().also { pendingStartId = it }
-        send(onAnswered = { pendingStartId = null }) { it.start(id, text, settings) }
+        val message = JSONObject()
+            .put("type", "start")
+            .put("request_id", id)
+            .put("text", text)
+            .put("settings", settings.toJson())
+        send(message, onAnswered = { pendingStartId = null })
     }
 
-    fun pause() = send { it.pause() }
+    fun pause() = send(command("pause"))
 
-    fun resume() = send { it.resume() }
+    fun resume() = send(command("resume"))
 
-    fun stop() = send { it.stop() }
+    fun stop() = send(command("stop"))
 
     /** Kill switch on the PC: stop at once and go to Standby there. */
-    fun kill() = send { it.kill() }
+    fun kill() = send(command("kill"))
 
     /** The PC's master switch (Enabled / Standby). */
-    fun arm(on: Boolean) = send { it.arm(on) }
+    fun arm(on: Boolean) = send(command("arm").put("armed", on))
 
     override fun onCleared() {
         connectivity.unregisterNetworkCallback(wifiCallback)
     }
 
-    private fun usePairing(newPairing: Pairing) {
-        pairing = newPairing
-        client = PcClient(newPairing)
-        status = null
-        problem = null
-        settingsLoaded = false
+    private suspend fun reload() {
+        val all = pcs.load()
+        val currentId = pcs.currentId()
+        paired = all
+        val chosen = all.firstOrNull { it.pcId == currentId } ?: all.firstOrNull()
+        if (chosen?.pcId != current?.pcId) settingsLoadedFor = null
+        current = chosen
+        link.use(chosen)
     }
 
-    private fun send(onAnswered: () -> Unit = {}, action: (PcClient) -> Unit) {
-        val current = client ?: return
+    /** Protocol v1 kept a plaintext code; it no longer works. Drop it and say so once. */
+    private suspend fun askToRepairLegacyPairing() {
+        val legacy = store.snapshot()[Keys.PC_HOST] ?: return
+        store.remove(Keys.PC_HOST, Keys.PC_PORT, Keys.PC_CODE)
+        if (paired.isEmpty()) {
+            problem = "Auto Typer now encrypts the connection to your PC. Pair $legacy again in Connection & Settings."
+        }
+    }
+
+    private fun command(type: String) = JSONObject().put("type", type)
+
+    private fun send(message: JSONObject, onAnswered: () -> Unit = {}) {
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) { action(current) }
+                link.request(message)
                 onAnswered()
-                status = withContext(Dispatchers.IO) { current.status() }
             } catch (e: PcException) {
                 onAnswered()
                 problem = e.message
             } catch (e: IOException) {
                 // It may not have arrived; a retried start reuses its id, so it types once.
-                problem = UNREACHABLE
+                problem = e.message ?: PcLink.NOT_CONNECTED
             }
-            wakeUp.trySend(Unit)
         }
     }
 
     companion object {
-        const val MAX_TEXT_LENGTH = 60_000 // keeps requests under the PC's 256 KB limit
-        private const val UNREACHABLE =
-            "Can't reach your PC. Check that its phone remote is on and you're on the same Wi-Fi."
+        const val MAX_TEXT_LENGTH = 60_000 // keeps messages under the PC's 256 KB limit
     }
 }

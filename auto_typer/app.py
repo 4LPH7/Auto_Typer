@@ -18,6 +18,7 @@ import tkinter
 import tkinter.filedialog
 from collections.abc import Callable
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
 from tkinter import messagebox
 from typing import Any
 
@@ -28,12 +29,17 @@ from . import _core, system
 from .background import SingleInstance, start_tray, write_icon
 from .clipboard import ClipboardFilter, ClipboardWatcher
 from .config import Settings, load_settings, save_settings, settings_path
+from .devices import DeviceStore
 from .hotkeys import HotkeyManager, canonical
 from .keys import CapsMode, is_word_gap, keystrokes, pause_seconds, tokenize
-from .remote import PROTOCOL_VERSION, RemoteError, RemoteServer, lan_ip
+from .remote import PROTOCOL_VERSION, RemoteError, RemoteServer, group_code, lan_ip, pair_uri
 from .typer import TypingEngine
 
 _PAD = 24  # outer horizontal padding
+PAIRING_TTL_S = 600  # matches the Rust core's enrollment TTL
+PAIRING_APPROVE_TIMEOUT_S = 120  # how long a pairing phone waits for the user's answer
+PAIRING_TTL_S = 600  # matches the Rust core's enrollment TTL
+PAIRING_APPROVE_TIMEOUT_S = 120  # the phone keeps waiting this long for an answer
 _GAP = 16  # space between sections
 _RESUME_COUNTDOWN_S = 3  # time to click back into the target after Resume
 # A kill hotkey must include one of these, so ordinary typing never trips it.
@@ -169,11 +175,20 @@ class AutoTyperApp:
         self._runs = 1
         self._remote_status: dict[str, Any] = {}  # replaced whole, read by the server thread
         self.remote = RemoteServer(
-            lambda: self._remote_status, lambda: self.settings, self._remote_command
+            lambda: self._remote_status,
+            lambda: self.settings,
+            self._remote_command,
+            kill=self._kill,
+            approve=self._approve_phone,
+            store=DeviceStore(),
+            on_paired=self._emit(self._on_phone_paired),
         )
         self.remote.set_arming(self._armed.is_set(), self._kill_lock.is_set())
         self._phone_dialog: ctk.CTkToplevel | None = None
         self._phone_label = ""
+        self._pairing_code = ""
+        self._pairing_until = 0.0
+        self._phones_shown_connected: list[str] | None = None
 
         self._build_ui()
         self._apply_settings_to_ui()
@@ -595,7 +610,7 @@ class AutoTyperApp:
                 self.start_button.pack(side="right")
 
         settings = self._collect_settings()
-        self._remote_status = {
+        status = {
             "version": PROTOCOL_VERSION,
             "phase": phase,
             "title": title,
@@ -617,6 +632,10 @@ class AutoTyperApp:
                 "start_delay_enabled": settings.start_delay_enabled,
             },
         }
+        if status != self._remote_status:
+            self._remote_status = status  # replaced whole: the server thread reads it
+            if self.remote.running:
+                self.remote.publish(status)
         self._update_phone_button()
 
     # -------------------------------------------------------------- actions
@@ -965,12 +984,10 @@ class AutoTyperApp:
     def _remote_command(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """Called on a server thread: run the command on the Tk thread and wait.
 
-        Kill and arm act here at once instead: they must not queue behind the
-        Tk thread (a modal dialog would hold them for the 5 s timeout).
+        Arm acts here at once instead: it must not queue behind the Tk thread (a
+        modal dialog would hold it for the 5 s timeout). Kill never comes here: the
+        server calls ``_kill`` directly.
         """
-        if name == "kill":
-            self._kill()
-            return {"ok": True}
         if name == "arm":
             refusal = self._set_armed(bool(args.get("armed")), source="phone")
             if refusal == "rearm_at_pc":
@@ -1015,15 +1032,21 @@ class AutoTyperApp:
         return {"ok": True}
 
     def _update_phone_button(self) -> None:
+        connected = self.remote.connected() if self.remote.running else []
         if not self.remote.running:
             label = "Phone"
-        elif time.monotonic() - self.remote.last_seen < 5:
+        elif connected:
             label = "Phone · connected"
         else:
             label = "Phone · on"
         if label != self._phone_label:
             self._phone_label = label
             self.phone_button.configure(text=label)
+        if self._pairing_code and time.monotonic() > self._pairing_until:
+            self._end_pairing()
+        if self._phone_dialog is not None and self._phone_dialog.winfo_exists():
+            if connected != self._phones_shown_connected:
+                self._show_phones()
 
     def _open_phone_dialog(self) -> None:
         if self._phone_dialog is not None and self._phone_dialog.winfo_exists():
@@ -1033,6 +1056,7 @@ class AutoTyperApp:
         dialog.title("Connect a phone")
         dialog.resizable(False, False)
         dialog.transient(self.app)
+        dialog.protocol("WM_DELETE_WINDOW", self._close_phone_dialog)
         self._phone_dialog = dialog
 
         body = ctk.CTkFrame(dialog, fg_color="transparent")
@@ -1046,48 +1070,154 @@ class AutoTyperApp:
         self.remote_toggle.set("On" if self.remote.running else "Off")
         self.remote_toggle.pack(side="right", padx=(24, 0))
 
+        self.pair_button = ctk.CTkButton(
+            body, text="Pair a new phone", command=self._begin_pairing, font=self.font_strong,
+            fg_color=ACCENT, text_color=GROUND, corner_radius=12, height=36,
+        )
         self.qr_canvas = tkinter.Canvas(body, bg="#ffffff", highlightthickness=0)
         self.pair_code = ctk.CTkLabel(body, text="", font=self.font_title, text_color=TEXT, anchor="w")
         self.pair_code.pack(fill="x", pady=(12, 0))
         self.pair_hint = ctk.CTkLabel(
             body, text="", font=self.font_small, text_color=MUTED, anchor="w", justify="left",
-            wraplength=300,
+            wraplength=320,
         )
         self.pair_hint.pack(fill="x", pady=(4, 0))
+        self.phones_frame = ctk.CTkFrame(body, fg_color="transparent")
+        self.phones_frame.pack(fill="x", pady=(16, 0))
         self._show_pairing()
+        self._show_phones()
+
+    def _close_phone_dialog(self) -> None:
+        self._end_pairing()
+        if self._phone_dialog is not None:
+            self._phone_dialog.destroy()
+        self._phone_dialog = None
 
     def _toggle_remote(self, value: str) -> None:
         if value == "On":
             try:
                 self.remote.start()
-            except OSError as exc:  # e.g. no network adapter
+            except OSError as exc:  # e.g. no network adapter, or the port is taken
                 self.remote_toggle.set("Off")
                 self.pair_hint.configure(text=f"Couldn't switch the remote on: {exc}")
                 return
         else:
+            self._end_pairing()
             self.remote.stop()
+        # The switch also decides whether the remote starts with Auto Typer, so paired
+        # phones reconnect after a restart.
+        self.settings.remote_enabled = value == "On"
+        save_settings(self.settings)
         self._show_pairing()
         self._update_phone_button()
 
+    def _begin_pairing(self) -> None:
+        self._pairing_code = self.remote.begin_enrollment()
+        self._pairing_until = time.monotonic() + PAIRING_TTL_S
+        self._show_pairing()
+
+    def _end_pairing(self) -> None:
+        """Hide the pairing code and stop it working (it is single-use and expires anyway)."""
+        if not self._pairing_code:
+            return
+        self._pairing_code = ""
+        self.remote.cancel_enrollment()
+        self._show_pairing()
+
     def _show_pairing(self) -> None:
+        if self._phone_dialog is None or not self._phone_dialog.winfo_exists():
+            return
+        self.qr_canvas.pack_forget()
+        self.pair_button.pack_forget()
+        self.pair_code.configure(text="")
         if not self.remote.running:
-            self.qr_canvas.pack_forget()
-            self.pair_code.configure(text="")
             self.pair_hint.configure(
-                text="Switch on to pair the Auto Typer app on your phone. "
-                "Only a phone with the code can control typing."
+                text="Switch on to use the Auto Typer app on your phone. Only phones you "
+                "pair can control typing, and everything they send is encrypted."
+            )
+            return
+        if not self._pairing_code:
+            self.pair_button.pack(fill="x", pady=(16, 0), before=self.pair_code)
+            self.pair_hint.configure(
+                text="Your phone must be on the same Wi-Fi. Allow Auto Typer if Windows "
+                "Firewall asks."
             )
             return
         host = lan_ip()
-        self._draw_qr(self.remote.pair_uri(host))
+        self._draw_qr(pair_uri(host, self.remote.port, self.remote.pc_id, self._pairing_code))
         self.qr_canvas.pack(pady=(16, 0), before=self.pair_code)
-        code = self.remote.code
-        self.pair_code.configure(text=f"{code[:4]} {code[4:]}")
+        self.pair_code.configure(text=group_code(self._pairing_code))
         self.pair_hint.configure(
             text=f"Scan with the Auto Typer app, or enter {host}:{self.remote.port} and this "
-            "code. Your phone must be on the same Wi-Fi. Allow Auto Typer if Windows "
-            "Firewall asks. Switching off and on makes a new code."
+            "code. It works once, for 10 minutes. You'll be asked to allow the phone."
         )
+
+    def _show_phones(self) -> None:
+        """List paired phones, each with an Unpair button."""
+        connected = self.remote.connected() if self.remote.running else []
+        self._phones_shown_connected = connected
+        for child in self.phones_frame.winfo_children():
+            child.destroy()
+        phones = self.remote.devices()
+        if not phones:
+            return
+        ctk.CTkLabel(
+            self.phones_frame, text="Paired phones", font=self.font_strong, text_color=TEXT,
+            anchor="w",
+        ).pack(fill="x")
+        for phone in phones:
+            row = ctk.CTkFrame(self.phones_frame, fg_color="transparent")
+            row.pack(fill="x", pady=(6, 0))
+            state = "connected" if phone.id in connected else (
+                "paired" if phone.active else "waiting for first connection"
+            )
+            ctk.CTkLabel(
+                row, text=f"{phone.name} · {state}", font=self.font_body, text_color=TEXT,
+                anchor="w",
+            ).pack(side="left")
+            ctk.CTkButton(
+                row, text="Unpair", width=72, height=28, corner_radius=10, font=self.font_small,
+                fg_color="transparent", border_width=1, border_color=DANGER, text_color=DANGER,
+                hover_color=SURFACE, command=lambda i=phone.id: self._unpair(i),
+            ).pack(side="right")
+
+    def _unpair(self, device_id: str) -> None:
+        try:
+            self.remote.revoke(device_id)
+        except OSError as exc:
+            messagebox.showerror("Unpair", f"Couldn't save the change: {exc}", parent=self.app)
+        self._show_phones()
+
+    def _on_phone_paired(self) -> None:
+        self._toast("Phone paired")
+        if self._phone_dialog is not None and self._phone_dialog.winfo_exists():
+            self._show_phones()
+
+    def _approve_phone(self, name: str, ip: str) -> bool:
+        """Ask whether a phone that knows the pairing code may pair (server thread; blocks)."""
+        answer: Future[bool] = Future()
+
+        def ask() -> None:
+            self._pairing_code = ""  # the server spent the code on this phone
+            self._show_pairing()
+            self._show_window()
+            parent = self._phone_dialog if self._phone_dialog is not None else self.app
+            answer.set_result(
+                messagebox.askyesno(
+                    "Pair a phone",
+                    f"Allow “{name}” ({ip}) to control typing on this PC?",
+                    parent=parent,
+                )
+            )
+
+        self._events.put((ask, ()))
+        try:
+            allowed = answer.result(timeout=PAIRING_APPROVE_TIMEOUT_S)
+        except FutureTimeout:
+            allowed = False
+        if not allowed:  # the code was seen by someone we said no to: close it
+            self.remote.cancel_enrollment()
+        return allowed
 
     def _draw_qr(self, text: str) -> None:
         """Draw *text* as a QR code, black on white so any scanner can read it."""
@@ -1128,6 +1258,11 @@ class AutoTyperApp:
                 system.set_autostart(True)  # keep the entry current if the exe moved
         except OSError:
             pass
+        if self.settings.remote_enabled:  # paired phones reconnect on their own
+            try:
+                self.remote.start()
+            except OSError as exc:
+                self._toast(f"Couldn't start the phone remote: {exc}")
 
     def _close_window(self) -> None:
         """The window's close button: hide to the tray, or quit if that's off."""

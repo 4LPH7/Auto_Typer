@@ -49,6 +49,8 @@ pub struct Settings {
     pub kill_lock: bool,
     /// Load newly copied text into the text box.
     pub clipboard_mode: bool,
+    /// Start the phone remote with the app, so paired phones reconnect.
+    pub remote_enabled: bool,
 }
 
 impl Default for Settings {
@@ -73,6 +75,7 @@ impl Default for Settings {
             armed: true,
             kill_lock: false,
             clipboard_mode: false,
+            remote_enabled: false,
         }
     }
 }

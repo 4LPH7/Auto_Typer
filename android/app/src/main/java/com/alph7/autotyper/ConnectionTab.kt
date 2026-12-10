@@ -73,19 +73,34 @@ private fun Section(title: String, content: @Composable () -> Unit) {
 
 @Composable
 private fun PcCard(model: RemoteViewModel) {
-    val pairing = model.pairing
-    Section("PC remote (Wi-Fi)") {
-        if (pairing == null || model.changingPc) {
+    Section("PC remote (Wi-Fi, encrypted)") {
+        model.paired.forEach { pc ->
+            val inUse = pc.pcId == model.current?.pcId
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(pc.address, fontWeight = if (inUse) FontWeight.SemiBold else FontWeight.Normal)
+                    Text(
+                        when {
+                            !pc.usable -> "Pair again: this phone can't read its key"
+                            inUse -> "In use"
+                            else -> "Paired"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (!inUse) TextButton(onClick = { model.usePc(pc.pcId) }) { Text("Use") }
+                TextButton(onClick = { model.unpair(pc.pcId) }) { Text("Unpair") }
+            }
+        }
+        if (model.paired.isEmpty() || model.pairingFormOpen || model.waitingForApproval) {
             PairPcForm(
-                onPaired = model::pair,
-                onCancel = if (pairing != null) model::cancelChangingPc else null,
+                onPair = model::pair,
+                waiting = model.waitingForApproval,
+                onCancel = if (model.paired.isNotEmpty()) model::closePairingForm else null,
             )
         } else {
-            Text("Paired with ${pairing.host}:${pairing.port}", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(onClick = model::startChangingPc) { Text("Change PC") }
-                TextButton(onClick = model::unpair) { Text("Unpair") }
-            }
+            FilledTonalButton(onClick = model::openPairingForm) { Text("Pair another PC") }
         }
     }
 }

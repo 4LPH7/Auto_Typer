@@ -8,4 +8,14 @@ license.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rand = "0.9"
-tiny_http = "0.12"
+tungstenite = "0.29"
+# Phone remote v2: AES-256-GCM frames, HKDF-SHA256 keys, P-256 ECDH for forward secrecy.
+aes-gcm = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+p256 = { version = "0.13", features = ["ecdh"] }
+base64 = "0.22"
+
+[dev-dependencies]
+tungstenite = "0.29"
