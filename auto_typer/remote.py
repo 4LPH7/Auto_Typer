@@ -80,6 +80,7 @@ class RemoteServer:
         self._host = host
         self._port = port
         self._on_paired = on_paired
+        self._get_status = get_status
         pc_id, devices = store.load()
         self._core = _core.RemoteServer(
             lambda: json.dumps(get_status()),
@@ -133,6 +134,7 @@ class RemoteServer:
         self._core.set_arming(armed, kill_lock)
 
     def start(self) -> None:
+        self.publish(self._get_status())  # a phone's welcome carries it before any change
         self._core.start(self._host, self._port)
 
     def stop(self) -> None:

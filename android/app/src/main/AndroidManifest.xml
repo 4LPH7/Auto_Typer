@@ -18,7 +18,7 @@
 
     <uses-feature android:name="android.hardware.bluetooth" android:required="true" />
 
-    <!-- Cleartext is needed: the PC serves plain HTTP on the home network. -->
+    <!-- Cleartext ws:// is needed on the home network; every message inside is AES-GCM encrypted. -->
     <application
         android:name=".AutoTyperApp"
         android:dataExtractionRules="@xml/data_extraction_rules"

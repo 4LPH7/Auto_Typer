@@ -115,6 +115,11 @@ def test_a_paired_phone_remembers_the_pc_after_a_restart(host, tmp_path):
         again.server.stop()
 
 
+def test_the_welcome_carries_the_status_before_any_change(host, phone):
+    assert phone.reply["status"] == STATUS
+    assert (phone.reply["armed"], phone.reply["kill_lock"]) == (True, False)
+
+
 def test_start_merges_and_clamps_settings(host, phone):
     ack = phone.request({
         "type": "start", "request_id": "r1", "text": "hello",

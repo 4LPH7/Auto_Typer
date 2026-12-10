@@ -320,4 +320,44 @@ mod tests {
         assert_ne!(device_tag(&key, &[1u8; 32]), device_tag(&key, &[2u8; 32]));
         assert_eq!(device_tag(&key, &[1u8; 32]).len(), 32);
     }
+
+    /// The same vectors are pinned in tests/v2_client.py's output and in Android's
+    /// SecureChannelTest.kt, so all three implementations agree byte for byte.
+    #[test]
+    fn shared_vectors_match_python_and_kotlin() {
+        let key: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let (cn, sn) = ([2u8; 32], [3u8; 32]);
+        assert_eq!(
+            hex(&enroll_secret("0123456789ABCDEFGHJK")),
+            "2e400a91b33d4a84e3fa236e57662c84c0c4652af956f32d9ae05520077b7034"
+        );
+        assert_eq!(device_tag(&key, &cn), "591e135c72153a8234a6530701e17242");
+        let fields: [&[u8]; 8] = [
+            b"2",
+            b"device",
+            b"tag",
+            &cn,
+            b"\x04pub",
+            b"pc-1",
+            &sn,
+            b"\x04spub",
+        ];
+        assert_eq!(
+            hex(&transcript_hash(&fields)),
+            "1b1aad210bfd485032385e47e900d7c9603818eb03110bd1d45615ee78deae7c"
+        );
+        let (c2s, s2c) = session_keys(&key, &[1u8; 32], &cn, &sn, &[4u8; 32]);
+        assert_eq!(
+            hex(&c2s),
+            "975fdaec5fd7afce725fd2d7bb38dda0bdf4d85141fbf9931d92ec791747bb0c"
+        );
+        assert_eq!(
+            hex(&s2c),
+            "47572270b6c9c06ca8a934ba57e3b57d1efd90f6ce008b3c1fa11ff6911ac65a"
+        );
+        assert_eq!(
+            hex(&seal(&key, 5, b"hello")),
+            "0000000000000005f0c4ae0eac0ec4a9676e9c16d1d57d6e55c75fc607"
+        );
+    }
 }

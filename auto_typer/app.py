@@ -984,12 +984,10 @@ class AutoTyperApp:
     def _remote_command(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """Called on a server thread: run the command on the Tk thread and wait.
 
-        Kill and arm act here at once instead: they must not queue behind the
-        Tk thread (a modal dialog would hold them for the 5 s timeout).
+        Arm acts here at once instead: it must not queue behind the Tk thread (a
+        modal dialog would hold it for the 5 s timeout). Kill never comes here: the
+        server calls ``_kill`` directly.
         """
-        if name == "kill":
-            self._kill()
-            return {"ok": True}
         if name == "arm":
             refusal = self._set_armed(bool(args.get("armed")), source="phone")
             if refusal == "rearm_at_pc":

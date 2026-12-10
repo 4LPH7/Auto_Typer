@@ -1,6 +1,8 @@
 """Tests for the Windows integrations; they run only where the real thing exists."""
 
 import sys
+import threading
+import time
 
 import pytest
 
@@ -52,10 +54,24 @@ def test_a_copy_from_our_own_window_is_not_read_back():
         root.clipboard_clear()
         root.clipboard_append("cut from our own box")
         root.update()
-        assert system.read_copied_text() is None
+        assert _while_tk_pumps(root, system.read_copied_text) is None
     finally:
+        _while_tk_pumps(root, lambda: system.copy_text(before))
         root.destroy()
-        system.copy_text(before)
+
+
+def _while_tk_pumps(root, fn):
+    """Run *fn* on another thread while Tk keeps pumping, as the app's watcher does. Tk renders
+    the clipboard lazily, so a clipboard manager that opens it waits on Tk's thread; blocking
+    that thread here would lock this test out of the clipboard."""
+    result = []
+    worker = threading.Thread(target=lambda: result.append(fn()))
+    worker.start()
+    while worker.is_alive():
+        root.update()
+        time.sleep(0.01)
+    assert result, "the clipboard call raised"
+    return result[0]
 
 
 @windows_only
