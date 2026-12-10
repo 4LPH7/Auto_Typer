@@ -112,15 +112,22 @@ def start_tray(
     keep_running: Callable[[], bool],
     on_toggle_keep_running: Callable[[], None],
     on_toggle_autostart: Callable[[], None],
+    armed: Callable[[], bool],
+    on_toggle_armed: Callable[[], None],
+    on_kill: Callable[[], None],
 ) -> Any:
     """Show the tray icon on its own thread and return it (a ``pystray.Icon``).
 
-    The callbacks run on the tray's thread; the app marshals them to Tk.
+    The callbacks run on the tray's thread; the app marshals them to Tk, except
+    ``on_kill``, which must act at once from any thread.
     """
     import pystray  # here, so tests and headless runs don't need a tray
 
     menu = pystray.Menu(
         pystray.MenuItem("Show Auto Typer", on_show, default=True),
+        pystray.MenuItem("Enabled", on_toggle_armed, checked=lambda item: armed()),
+        pystray.MenuItem("Kill switch: stop now and go to Standby", on_kill),
+        pystray.Menu.SEPARATOR,
         pystray.MenuItem(
             "Keep running when closed",
             on_toggle_keep_running,

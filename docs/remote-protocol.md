@@ -30,6 +30,8 @@ All bodies and replies are JSON.
 | `POST /api/pause` | none | `{"ok": true}` |
 | `POST /api/resume` | none | `{"ok": true}` |
 | `POST /api/stop` | none | `{"ok": true}` |
+| `POST /api/kill` | none | `{"ok": true}` |
+| `POST /api/arm` | `{"armed": true}` or `{"armed": false}` | `{"ok": true}` |
 
 Status object:
 
@@ -42,14 +44,19 @@ Status object:
   "done": 58,
   "total": 149,
   "elapsed_s": 2.4,
+  "armed": true,
+  "kill_lock": false,
   "settings": {
     "speed_ms": 25, "delay_ms": 0, "loop_count": 1, "human_jitter_pct": 0, "caps_mode": "as_is",
-    "paste_mode": false, "focus_guard": true
+    "paste_mode": false, "focus_guard": true, "start_delay_ms": 3000, "start_delay_enabled": true
   }
 }
 ```
 
-`phase` is one of `ready`, `empty`, `countdown`, `typing`, `paused`, `done`, `stopped`.
+`phase` is one of `ready`, `empty`, `countdown`, `typing`, `paused`, `done`, `stopped`, `standby`,
+`killed`.
+`start_delay_ms` is the countdown before typing, 0–30000 ms; `start_delay_enabled: false` starts
+typing at once.
 `caps_mode` is one of `as_is`, `uppercase`, `lowercase`, `sentence_case`.
 `paste_mode` puts the text on the PC's clipboard and presses Ctrl+V instead of typing it.
 `focus_guard` pauses typing if the PC's active window changes; `resume` continues into whichever
@@ -65,6 +72,16 @@ them and older PCs ignore them.
 - The PC shows the phone's text and settings in its own window before typing, after its usual
   countdown, into whichever window is active.
 
+### Master switch and kill switch
+
+`armed` is the PC's master switch. On Standby (`armed: false`) `start` and `resume` are refused
+with 423, even a repeated `request_id`. `pause`, `stop`, `kill` and `arm {"armed": false}` always
+work.
+
+`kill` stops typing at once, releases any keys the PC is holding, and puts the PC on Standby with
+`kill_lock: true`. While `kill_lock` is set, `arm {"armed": true}` from the phone is refused with
+403: only the PC can re-arm after a kill. Without a kill lock the phone may switch Standby off again.
+
 ## Errors
 
 Errors reply `{"error": "…"}` with:
@@ -73,10 +90,11 @@ Errors reply `{"error": "…"}` with:
 | --- | --- |
 | 400 | invalid JSON, empty text, a wrong type (booleans must be `true`/`false`), or an unknown `caps_mode` |
 | 401 | missing or wrong code |
-| 403 | the phone isn't on a private (local) network address |
+| 403 | the phone isn't on a private (local) network address, or it tried to re-arm after a kill |
 | 404 | unknown path |
 | 409 | `start` while typing is already running |
 | 413 | body over 256 KB |
+| 423 | `start` or `resume` while the PC is on Standby |
 | 429 | 5 wrong codes from one address within 60 s; wait a minute |
 | 503 | the PC app didn't answer in time |
 

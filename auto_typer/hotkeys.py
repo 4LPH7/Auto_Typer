@@ -96,8 +96,15 @@ class HotkeyManager:
 
     @staticmethod
     def format_names(names: list[str] | set[str]) -> str:
-        """Human-readable label, modifiers first: ``Ctrl+Alt+T``."""
-        ordered = sorted(names, key=lambda n: (not _is_modifier(n), n))
+        """Human-readable label, modifiers first in Windows order: ``Ctrl+Alt+T``."""
+        order = {"ctrl": 0, "shift": 1, "alt": 2, "cmd": 3}
+
+        def rank(name: str) -> tuple[int, str]:
+            if _is_modifier(name):
+                return order.get(_CANONICAL_MODIFIERS.get(name, name), 4), name
+            return 5, name
+
+        ordered = sorted(names, key=rank)
         parts = [_PRETTY_NAMES.get(n, n.capitalize()) for n in ordered]
         return "+".join(parts) if parts else "Not Set"
 
@@ -127,20 +134,31 @@ class HotkeyManager:
         with self._lock:
             repeat = name in self._pressed  # Windows auto-repeats a held key
             self._pressed.add(name)
-            if self._capturing:
+            matches = (
+                not repeat and bool(self._hotkey)
+                and canonical(self._pressed) == canonical(self._hotkey)
+            )
+            if self._capturing and matches:
+                # The current combination still works while a new one is being
+                # recorded (the kill switch must never be off): fire it and end
+                # the capture, keeping the combination as it was.
+                fire_trigger = True
+                fire_captured = sorted(self._hotkey)
+                self._capturing = False
+            elif self._capturing:
                 # Capture completes as soon as a non-modifier joins the
                 # combination; a bare modifier completes on its release.
                 if not _is_modifier(name):
                     fire_captured = sorted(self._pressed)
                     self._hotkey = frozenset(fire_captured)
                     self._capturing = False
-            elif not repeat and self._hotkey and canonical(self._pressed) == canonical(self._hotkey):
+            elif matches:
                 fire_trigger = True
 
+        if fire_trigger:
+            self._on_trigger()
         if fire_captured is not None:
             self._on_captured(fire_captured)
-        elif fire_trigger:
-            self._on_trigger()
 
     def _on_release(self, key: Any, injected: bool = False) -> None:
         if injected:  # the app's own typing, e.g. a typed {Esc}

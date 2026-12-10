@@ -7,8 +7,10 @@ A modern and customizable auto-typing application built with Python 3.15 and Cus
 - **Hotkey Support**: Assign any key combination as a global hotkey to trigger auto-typing.
 - **Caps Mode**: `As Is`, `All Caps`, `Sentence Case`, and `Lower Case`.
 - **Loop / Repeat**: Repeat the text N times or infinitely (0).
-- **Start Countdown**: A configurable 3-2-1 countdown so you can focus the target window before typing starts.
+- **Start Delay**: A countdown before typing starts (0–30 s, in 0.1 s steps) so you can focus the target window. Switch it off to type the moment you trigger it.
 - **Pause / Resume**: Pause an in-flight session and resume it later; `ESC` always stops.
+- **Enabled / Standby**: The master switch in the header (and the tray) disarms every trigger — hotkeys, the Start button and the phone — without closing Auto Typer. Switching to Standby also stops typing in progress.
+- **Kill Switch**: The red Kill button, the tray item, the phone, or `Ctrl+Alt+Backspace` (rebindable) stops typing at once — mid-word, mid-`{Sleep}` — releases any keys Auto Typer was holding, and puts it on Standby. Only the PC can switch it back on.
 - **Progress Bar**: Live character progress (`x / N · %`) while typing.
 - **Load Text from File**: Pick a `.txt` file instead of pasting.
 - **Types Anything**: accents, symbols, emoji and non-Latin scripts (`café`, `—`, `你好`, `🙂`) arrive as written, not just US-keyboard characters.
@@ -22,7 +24,7 @@ A modern and customizable auto-typing application built with Python 3.15 and Cus
 - **Dark and Light Mode**: Light / Dark toggle in the header; preference is remembered.
 - **Runs in the Background**: closing the window keeps Auto Typer in the system tray, so hotkeys and the phone remote keep working. Right-click the tray icon to show it, turn this off, start it with Windows, or quit. Launching it again brings back the running copy.
 - **Polished UI**: Compact window with a pinned action bar (status, progress, Start / Pause / Stop), a live word, keystroke and time estimate for your text, keycap-style hotkey buttons, and a letter-case control labelled by its effect.
-- **Fast Typing Engine**: Types in small chunks with no hidden per-call pauses — the requested speed is the speed you get, and Stop always answers within a few keystrokes.
+- **Fast Typing Engine**: Types in small chunks with no hidden per-call pauses — the requested speed is the speed you get, and Stop answers within one keystroke, even at the slowest speed.
 
 ## Requirements
 - **Python 3.15 or higher**

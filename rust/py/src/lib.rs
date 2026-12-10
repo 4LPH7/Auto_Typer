@@ -5,10 +5,11 @@
 //! carry an HTTP `status` attribute (`RemoteError`), or are timeouts, and are
 //! mapped to remote replies in [`PyRemoteHost`].
 
+use auto_typer_core::arming::{self, Source};
 use auto_typer_core::config::{self, Settings};
 use auto_typer_core::engine::{Engine, Host};
 use auto_typer_core::keys::{self, CapsMode, Token};
-use auto_typer_core::remote::{self, busy, RemoteError, RemoteHost};
+use auto_typer_core::remote::{self, busy, Remote, RemoteError, RemoteHost};
 use auto_typer_core::server::RemoteServer as CoreServer;
 use pyo3::call::PyCallArgs;
 use pyo3::exceptions::{PyOSError, PyTimeoutError, PyValueError};
@@ -142,6 +143,25 @@ fn parse_settings(json: &str) -> PyResult<Settings> {
 #[pyfunction]
 fn make_code() -> String {
     remote::make_code()
+}
+
+/// Why `action` may not run now (`"standby"` or `"rearm_at_pc"`), or None if it may.
+/// `source` is `"desktop"` or `"phone"`.
+#[pyfunction]
+fn arming_check(
+    action: &str,
+    armed: bool,
+    kill_lock: bool,
+    source: &str,
+) -> PyResult<Option<&'static str>> {
+    let source = match source {
+        "desktop" => Source::Desktop,
+        "phone" => Source::Phone,
+        other => return Err(PyValueError::new_err(format!("unknown source {other:?}"))),
+    };
+    Ok(arming::check(action, armed, kill_lock, source)
+        .err()
+        .map(|r| r.code()))
 }
 
 // --- typing engine -----------------------------------------------------------
@@ -280,13 +300,28 @@ impl TypingEngine {
         py.allow_threads(|| self.engine.pause());
     }
 
-    fn resume(&self, py: Python<'_>, countdown_s: i64) {
-        py.allow_threads(|| self.engine.resume(countdown_s));
+    /// Stop at once and mark the session as ended by the kill switch.
+    fn kill(&self, py: Python<'_>) {
+        py.allow_threads(|| self.engine.kill());
+    }
+
+    fn resume(&self, py: Python<'_>, countdown_ms: i64) {
+        py.allow_threads(|| self.engine.resume(countdown_ms));
     }
 
     #[getter]
     fn running(&self, py: Python<'_>) -> bool {
         py.allow_threads(|| self.engine.running())
+    }
+
+    #[getter]
+    fn stopped(&self, py: Python<'_>) -> bool {
+        py.allow_threads(|| self.engine.stopped())
+    }
+
+    #[getter]
+    fn killed(&self, py: Python<'_>) -> bool {
+        py.allow_threads(|| self.engine.killed())
     }
 
     #[getter]
@@ -381,6 +416,9 @@ impl RemoteHost for PyRemoteHost {
 #[pyclass(frozen)]
 struct RemoteServer {
     inner: Mutex<CoreServer<PyRemoteHost>>,
+    /// The request handler, reachable without the mutex: `set_arming` runs inside
+    /// the global-hotkey callback and must never wait for `stop` to finish a join.
+    remote: Arc<Remote<PyRemoteHost>>,
 }
 
 impl RemoteServer {
@@ -400,12 +438,15 @@ impl RemoteServer {
 impl RemoteServer {
     #[new]
     fn new(status: Py<PyAny>, settings: Py<PyAny>, command: Py<PyAny>) -> Self {
+        let server = CoreServer::new(PyRemoteHost {
+            status,
+            settings,
+            command,
+        });
+        let remote = server.remote_handle();
         RemoteServer {
-            inner: Mutex::new(CoreServer::new(PyRemoteHost {
-                status,
-                settings,
-                command,
-            })),
+            inner: Mutex::new(server),
+            remote,
         }
     }
 
@@ -431,17 +472,24 @@ impl RemoteServer {
 
     #[getter]
     fn code(&self, py: Python<'_>) -> String {
-        self.with(py, |s| s.code())
+        py.allow_threads(|| self.remote.code())
+    }
+
+    /// Mirror the desktop's master switch and kill lock for the phone's requests.
+    /// Never waits on the server mutex (safe inside a global-hotkey callback).
+    fn set_arming(&self, armed: bool, kill_lock: bool) {
+        self.remote.set_arming(armed, kill_lock);
     }
 
     /// Seconds since the last authorized request, or None.
     #[getter]
     fn last_seen_age(&self, py: Python<'_>) -> Option<f64> {
-        self.with(py, |s| s.remote().last_seen_age().map(|d| d.as_secs_f64()))
+        py.allow_threads(|| self.remote.last_seen_age().map(|d| d.as_secs_f64()))
     }
 
     fn pair_uri(&self, py: Python<'_>, host: &str) -> String {
-        self.with(py, |s| remote::pair_uri(host, s.port(), &s.code()))
+        let port = self.with(py, |s| s.port());
+        remote::pair_uri(host, port, &self.remote.code())
     }
 
     /// Answer one request without HTTP: returns (status, JSON text).
@@ -454,8 +502,8 @@ impl RemoteServer {
         authorization: Option<&str>,
         body: &[u8],
     ) -> (u16, String) {
-        let (status, reply) = self.with(py, |s| {
-            s.remote()
+        let (status, reply) = py.allow_threads(|| {
+            self.remote
                 .handle(method, path, client_ip, authorization, body)
         });
         (status, reply.to_string())
@@ -479,6 +527,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(save_settings_json, m)?)?;
     m.add_function(wrap_pyfunction!(validate_settings_json, m)?)?;
     m.add_function(wrap_pyfunction!(make_code, m)?)?;
+    m.add_function(wrap_pyfunction!(arming_check, m)?)?;
     m.add_class::<TypingEngine>()?;
     m.add_class::<RemoteServer>()?;
     Ok(())

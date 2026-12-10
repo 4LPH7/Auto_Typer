@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use crate::arming::{self, Refusal, Source};
 use crate::config::Settings;
 use crate::keys::CapsMode;
 
@@ -22,9 +25,15 @@ const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O or 1
 const CODE_LENGTH: usize = 8;
 const MAX_FAILURES: usize = 5;
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
-const COMMANDS: [&str; 4] = ["start", "pause", "resume", "stop"];
-const INT_SETTINGS: [&str; 4] = ["speed_ms", "delay_ms", "loop_count", "human_jitter_pct"];
-const BOOL_SETTINGS: [&str; 2] = ["paste_mode", "focus_guard"];
+const COMMANDS: [&str; 6] = ["start", "pause", "resume", "stop", "kill", "arm"];
+const INT_SETTINGS: [&str; 5] = [
+    "speed_ms",
+    "delay_ms",
+    "loop_count",
+    "human_jitter_pct",
+    "start_delay_ms",
+];
+const BOOL_SETTINGS: [&str; 3] = ["paste_mode", "focus_guard", "start_delay_enabled"];
 const BUSY_MESSAGE: &str = "the PC app is busy, try again";
 
 /// A refusal to send back to the phone, with its HTTP status.
@@ -141,15 +150,27 @@ fn set_int(s: &mut Settings, name: &str, value: i64) {
         "speed_ms" => s.speed_ms = value,
         "delay_ms" => s.delay_ms = value,
         "loop_count" => s.loop_count = value,
-        _ => s.human_jitter_pct = value,
+        "human_jitter_pct" => s.human_jitter_pct = value,
+        "start_delay_ms" => s.start_delay_ms = value,
+        _ => unreachable!("not in INT_SETTINGS: {name}"),
     }
 }
 
 fn set_bool(s: &mut Settings, name: &str, value: bool) {
     match name {
         "paste_mode" => s.paste_mode = value,
-        _ => s.focus_guard = value,
+        "focus_guard" => s.focus_guard = value,
+        "start_delay_enabled" => s.start_delay_enabled = value,
+        _ => unreachable!("not in BOOL_SETTINGS: {name}"),
     }
+}
+
+fn refused(refusal: Refusal) -> RemoteError {
+    let status = match refusal {
+        Refusal::Standby => 423,
+        Refusal::RearmAtPc => 403,
+    };
+    RemoteError::new(status, refusal.message())
 }
 
 /// Auth state and request routing. Thread-safe; the HTTP layer calls [`Remote::handle`].
@@ -159,7 +180,14 @@ pub struct Remote<H: RemoteHost> {
     failures: Mutex<HashMap<String, Vec<Instant>>>,
     last_start_id: Mutex<Option<Value>>,
     last_seen: Mutex<Option<Instant>>,
+    // The desktop's master switch and kill lock, mirrored here so a refusal never
+    // waits on the desktop app (and comes before the duplicate-request shortcut).
+    // One atomic for both, so a reader never sees half of an update.
+    arming: AtomicU8,
 }
+
+const ARMED: u8 = 1;
+const KILL_LOCK: u8 = 2;
 
 impl<H: RemoteHost> Remote<H> {
     pub fn new(host: H, code: String) -> Self {
@@ -169,7 +197,25 @@ impl<H: RemoteHost> Remote<H> {
             failures: Mutex::new(HashMap::new()),
             last_start_id: Mutex::new(None),
             last_seen: Mutex::new(None),
+            arming: AtomicU8::new(ARMED),
         }
+    }
+
+    /// Mirror the desktop's master switch and kill lock.
+    pub fn set_arming(&self, armed: bool, kill_lock: bool) {
+        let bits = if armed { ARMED } else { 0 } | if kill_lock { KILL_LOCK } else { 0 };
+        self.arming.store(bits, Ordering::SeqCst);
+    }
+
+    fn check(&self, action: &str) -> Result<(), RemoteError> {
+        let bits = self.arming.load(Ordering::SeqCst);
+        arming::check(
+            action,
+            bits & ARMED != 0,
+            bits & KILL_LOCK != 0,
+            Source::Phone,
+        )
+        .map_err(refused)
     }
 
     /// Install a new pairing code and forget lockouts, the last start id and last-seen time.
@@ -247,13 +293,27 @@ impl<H: RemoteHost> Remote<H> {
                 .map_err(|_| RemoteError::new(400, "body is not valid JSON"))?
         };
 
-        if command != "start" {
-            return self.host.command(command, json!({}));
+        match command {
+            "start" => self.start(&payload),
+            "arm" => {
+                let armed = payload
+                    .get("armed")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| RemoteError::new(400, "armed must be true or false"))?;
+                self.check(if armed { "arm" } else { "disarm" })?;
+                self.host.command("arm", json!({ "armed": armed }))
+            }
+            _ => {
+                self.check(command)?;
+                self.host.command(command, json!({}))
+            }
         }
-        self.start(&payload)
     }
 
     fn start(&self, payload: &Value) -> Result<Value, RemoteError> {
+        // Standby is checked before the duplicate shortcut: a replayed id must not
+        // answer "ok" while Auto Typer is disarmed.
+        self.check("start")?;
         let request_id = payload.get("request_id").filter(|v| !v.is_null()).cloned();
         if let Some(id) = &request_id {
             if self
@@ -494,5 +554,66 @@ mod tests {
         let code = make_code();
         assert_eq!(code.len(), CODE_LENGTH);
         assert!(code.bytes().all(|b| CODE_ALPHABET.contains(&b)));
+    }
+
+    #[test]
+    fn standby_refuses_typing_even_for_a_repeated_request() {
+        let r = remote();
+        let body = r#"{"request_id":"r1","text":"hello"}"#;
+        assert_eq!(post(&r, "/api/start", body).0, 200);
+        r.set_arming(false, false);
+        assert_eq!(post(&r, "/api/start", body).0, 423); // not {"duplicate": true}
+        assert_eq!(post(&r, "/api/resume", "").0, 423);
+        assert_eq!(r.host().calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stopping_works_on_standby() {
+        let r = remote();
+        r.set_arming(false, true);
+        for path in ["/api/stop", "/api/pause", "/api/kill"] {
+            assert_eq!(post(&r, path, "").0, 200, "{path}");
+        }
+        let names: Vec<String> = r
+            .host()
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        assert_eq!(names, vec!["stop", "pause", "kill"]);
+    }
+
+    #[test]
+    fn the_phone_cannot_re_arm_after_a_kill() {
+        let r = remote();
+        r.set_arming(false, true);
+        assert_eq!(post(&r, "/api/arm", r#"{"armed":true}"#).0, 403);
+        assert_eq!(post(&r, "/api/arm", r#"{"armed":false}"#).0, 200);
+        r.set_arming(false, false);
+        assert_eq!(post(&r, "/api/arm", r#"{"armed":true}"#).0, 200);
+        assert_eq!(post(&r, "/api/arm", r#"{}"#).0, 400);
+        let calls = r.host().calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                ("arm".to_string(), json!({"armed": false})),
+                ("arm".to_string(), json!({"armed": true})),
+            ]
+        );
+    }
+
+    #[test]
+    fn start_accepts_the_start_delay() {
+        let r = remote();
+        let body =
+            r#"{"text":"hi","settings":{"start_delay_ms":1500,"start_delay_enabled":false}}"#;
+        assert_eq!(post(&r, "/api/start", body).0, 200);
+        let calls = r.host().calls.lock().unwrap().clone();
+        assert_eq!(calls[0].1["settings"]["start_delay_ms"], 1500);
+        assert_eq!(calls[0].1["settings"]["start_delay_enabled"], false);
+        let bad = r#"{"text":"hi","settings":{"start_delay_enabled":"no"}}"#;
+        assert_eq!(post(&r, "/api/start", bad).0, 400);
     }
 }

@@ -153,3 +153,48 @@ def test_pair_uri_carries_host_port_and_code(remote):
     assert server.pair_uri("192.168.1.5") == (
         f"autotyper://pair?host=192.168.1.5&port={server.port}&code={server.code}&v=1"
     )
+
+
+def test_standby_refuses_typing_even_for_a_repeated_start(remote):
+    server, calls = remote
+    body = {"request_id": "r1", "text": "hello"}
+    assert call(server, "POST", "/api/start", server.code, body)[0] == 200
+    server.set_arming(False, False)
+    status, reply = call(server, "POST", "/api/start", server.code, body)
+    assert status == 423 and "duplicate" not in reply
+    assert call(server, "POST", "/api/resume", server.code)[0] == 423
+    assert [name for name, _ in calls] == ["start"]
+
+
+def test_kill_and_stop_work_on_standby(remote):
+    server, calls = remote
+    server.set_arming(False, True)
+    assert call(server, "POST", "/api/kill", server.code)[0] == 200
+    assert call(server, "POST", "/api/stop", server.code)[0] == 200
+    assert [name for name, _ in calls] == ["kill", "stop"]
+
+
+def test_only_the_desktop_re_arms_after_a_kill(remote):
+    server, calls = remote
+    server.set_arming(False, True)
+    assert call(server, "POST", "/api/arm", server.code, {"armed": True})[0] == 403
+    server.set_arming(False, False)
+    assert call(server, "POST", "/api/arm", server.code, {"armed": True})[0] == 200
+    assert calls == [("arm", {"armed": True})]
+
+
+def test_start_carries_the_start_delay(remote):
+    server, calls = remote
+    body = {"text": "hi", "settings": {"start_delay_ms": 1500, "start_delay_enabled": False}}
+    assert call(server, "POST", "/api/start", server.code, body)[0] == 200
+    settings = calls[0][1]["settings"]
+    assert (settings.start_delay_ms, settings.start_delay_enabled) == (1500, False)
+
+
+def test_arming_rules_reach_python():
+    from auto_typer import _core
+
+    assert _core.arming_check("start", False, False, "desktop") == "standby"
+    assert _core.arming_check("arm", False, True, "phone") == "rearm_at_pc"
+    assert _core.arming_check("arm", False, True, "desktop") is None
+    assert _core.arming_check("kill", False, True, "phone") is None
