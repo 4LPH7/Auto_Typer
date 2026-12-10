@@ -38,6 +38,7 @@ from .typer import TypingEngine
 _PAD = 24  # outer horizontal padding
 PAIRING_TTL_S = 600  # matches the Rust core's enrollment TTL
 PAIRING_APPROVE_TIMEOUT_S = 120  # how long a pairing phone waits for the user's answer
+PC_NAME_MAX = 40  # fits one mDNS label and the phone's list
 PAIRING_TTL_S = 600  # matches the Rust core's enrollment TTL
 PAIRING_APPROVE_TIMEOUT_S = 120  # the phone keeps waiting this long for an answer
 _GAP = 16  # space between sections
@@ -1006,22 +1007,18 @@ class AutoTyperApp:
 
     def _run_remote_command(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         running = self.engine.running
-        if name in ("start", "resume") and self._refusal(name, "phone") is not None:
+        typing_request = name in ("start", "resume") or (
+            name == "clipboard" and args["mode"] == "type"
+        )
+        if typing_request and self._refusal("resume" if name == "resume" else "start", "phone"):
             raise RemoteError(423, "Auto Typer is on standby; switch it on first")
         if name == "start":
-            if running:
+            if running:  # before touching the settings
                 raise RemoteError(409, "already typing")
             self._set_fields(args["settings"])
-            self.text_input.delete("1.0", "end")
-            self.text_input.insert("1.0", args["text"])
-            self._update_estimate()
-            # Report what really happened: an error keeps the phone's request id
-            # unrecorded, so its retry is typed once Auto Typer is on again.
-            outcome = self.start_typing()
-            if outcome == "running":
-                raise RemoteError(409, "already typing")
-            if outcome != "started":
-                raise RemoteError(423, "Auto Typer is on standby; switch it on first")
+            self._type_from_phone(args["text"])
+        elif name == "clipboard":
+            self._clip_from_phone(args["text"], args["mode"])
         elif name == "pause" and running:
             self.engine.pause()
         elif name == "resume" and running:
@@ -1030,6 +1027,40 @@ class AutoTyperApp:
             self.stop_typing()
         self._update_status()
         return {"ok": True}
+
+    def _put_text(self, text: str) -> None:
+        if self.engine.running:  # never swap the text mid-session
+            raise RemoteError(409, "already typing")
+        self.text_input.delete("1.0", "end")
+        self.text_input.insert("1.0", text)
+        self._update_estimate()
+
+    def _type_from_phone(self, text: str) -> None:
+        self._put_text(text)
+        # Report what really happened: an error keeps the phone's request id
+        # unrecorded, so its retry is typed once Auto Typer is on again.
+        outcome = self.start_typing()
+        if outcome == "running":
+            raise RemoteError(409, "already typing")
+        if outcome != "started":
+            raise RemoteError(423, "Auto Typer is on standby; switch it on first")
+
+    def _clip_from_phone(self, text: str, mode: str) -> None:
+        """The phone's clipboard: onto this PC's clipboard, into the text box, or typed."""
+        if mode == "clipboard":
+            # Noted as our own first so Clipboard Mode doesn't load it back; private so
+            # clipboard history and cloud sync leave it alone, as with paste mode.
+            self.clipboard_filter.note_own_write(text)
+            try:
+                system.copy_text(text, private=True)
+            except OSError as exc:
+                raise RemoteError(503, "the PC clipboard is busy, try again") from exc
+            self._toast("Your phone's clipboard is on this PC's clipboard", throttle=True)
+        elif mode == "load":
+            self._put_text(text)
+            self._toast("Text from your phone loaded into Auto Typer", throttle=True)
+        else:
+            self._type_from_phone(text)
 
     def _update_phone_button(self) -> None:
         connected = self.remote.connected() if self.remote.running else []
@@ -1070,6 +1101,20 @@ class AutoTyperApp:
         self.remote_toggle.set("On" if self.remote.running else "Off")
         self.remote_toggle.pack(side="right", padx=(24, 0))
 
+        name_row = ctk.CTkFrame(body, fg_color="transparent")
+        name_row.pack(fill="x", pady=(12, 0))
+        ctk.CTkLabel(name_row, text="PC name", font=self.font_small, text_color=MUTED).pack(
+            side="left"
+        )
+        self.pc_name_entry = ctk.CTkEntry(
+            name_row, width=200, height=30, corner_radius=10, border_width=1,
+            fg_color=RAISED, border_color=RAISED, text_color=TEXT, font=self.font_body,
+        )
+        self.pc_name_entry.insert(0, self.settings.pc_name)
+        self.pc_name_entry.pack(side="right")
+        self.pc_name_entry.bind("<FocusOut>", lambda _e: self._save_pc_name())
+        self.pc_name_entry.bind("<Return>", lambda _e: self._save_pc_name())
+
         self.pair_button = ctk.CTkButton(
             body, text="Pair a new phone", command=self._begin_pairing, font=self.font_strong,
             fg_color=ACCENT, text_color=GROUND, corner_radius=12, height=36,
@@ -1092,6 +1137,20 @@ class AutoTyperApp:
         if self._phone_dialog is not None:
             self._phone_dialog.destroy()
         self._phone_dialog = None
+
+    def _save_pc_name(self) -> None:
+        """The name phones see when they look for PCs; a running remote re-advertises it."""
+        name = " ".join(self.pc_name_entry.get().split())[:PC_NAME_MAX] or Settings().pc_name
+        if name == self.settings.pc_name:
+            return
+        self.settings.pc_name = name
+        save_settings(self.settings)
+        if self.remote.running:
+            try:
+                self.remote.start()  # restarts with the new advert; phones reconnect
+            except OSError as exc:
+                self._toast(f"Couldn't restart the phone remote: {exc}")
+            self._update_phone_button()
 
     def _toggle_remote(self, value: str) -> None:
         if value == "On":

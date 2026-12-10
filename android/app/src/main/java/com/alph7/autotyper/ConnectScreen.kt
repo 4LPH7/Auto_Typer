@@ -23,12 +23,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.alph7.autotyper.net.FoundPc
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
 /** Pair this phone with a PC: scan its QR code, or type its address and code. [waiting]: the PC is asking its user. */
 @Composable
-fun PairPcForm(onPair: (PairRequest) -> Unit, waiting: Boolean, onCancel: (() -> Unit)? = null) {
+fun PairPcForm(
+    onPair: (PairRequest) -> Unit,
+    waiting: Boolean,
+    found: List<FoundPc> = emptyList(),
+    onCancel: (() -> Unit)? = null,
+) {
     var address by rememberSaveable { mutableStateOf("") }
     var code by rememberSaveable { mutableStateOf("") }
     var problem by remember { mutableStateOf<String?>(null) }
@@ -61,6 +67,12 @@ fun PairPcForm(onPair: (PairRequest) -> Unit, waiting: Boolean, onCancel: (() ->
             },
             modifier = Modifier.fillMaxWidth().height(52.dp),
         ) { Text("Scan QR code") }
+        if (found.isNotEmpty()) {
+            Text("On this Wi-Fi (tap to fill in the address):", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            found.forEach { pc ->
+                TextButton(onClick = { address = "${pc.host}:${pc.port}" }) { Text("${pc.name} · ${pc.host}") }
+            }
+        }
         OutlinedTextField(
             value = address,
             onValueChange = { address = it },

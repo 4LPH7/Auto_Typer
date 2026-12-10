@@ -223,6 +223,16 @@ def test_unpairing_closes_the_session_and_forgets_the_key(host, tmp_path):
     assert DeviceStore(tmp_path / "devices.json").load()[1] == []
 
 
+def test_clipboard_sync_reaches_the_desktop_once(host, phone):
+    clip = {"type": "clipboard", "request_id": "c1", "text": "from my phone", "mode": "load"}
+    assert phone.request(clip)["ok"]
+    assert phone.request(clip)["duplicate"] is True
+    assert host.calls == [("clipboard", {"text": "from my phone", "mode": "load"})]
+    host.server.set_arming(False, False)
+    typed = {"type": "clipboard", "request_id": "c2", "text": "x", "mode": "type"}
+    assert phone.request(typed)["error"] == "standby"
+
+
 def test_pair_uri_carries_everything_the_phone_needs():
     assert pair_uri("192.168.1.5", 8765, "ab12", "CODE") == (
         "autotyper://pair?v=2&host=192.168.1.5&port=8765&id=ab12&code=CODE"

@@ -5,6 +5,7 @@
 pub mod arming;
 pub mod config;
 pub mod crypto;
+pub mod discovery;
 pub mod engine;
 pub mod keys;
 pub mod pairing;

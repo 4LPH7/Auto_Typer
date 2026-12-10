@@ -13,6 +13,13 @@
 - The phone remote can start with Auto Typer, so paired phones reconnect after a restart.
 
 ### Added
+- **Phone → PC clipboard sync.** Send the phone's clipboard to the PC's clipboard, into Auto
+  Typer's text box, or straight to typing: one tap on the Remote tab, a Quick Settings tile, Share
+  → Auto Typer from any app, or (opt-in) automatically when you open the app after copying.
+  Clips apps mark private are never sent automatically and ask first otherwise.
+- **The phone finds the PC.** The PC announces itself on the Wi-Fi (mDNS) under a name you choose
+  in the Phone dialog; the app lists PCs to pair with and follows a paired PC to its new address
+  when the router gives it another one.
 - **Android: Material 3 redesign.** Remote / Snippets / Connection tabs, Dynamic Color on Android
   12+, a live progress card, settings in a bottom sheet, and a Kill switch (also in the
   notification) that stops Bluetooth typing within a keystroke and releases every key.

@@ -56,6 +56,7 @@ fun ConnectionTab(pc: RemoteViewModel, bluetooth: BluetoothViewModel) {
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         PcCard(pc)
+        if (pc.current != null) ClipboardCard(pc)
         BluetoothCard(bluetooth)
         NotificationsCard()
     }
@@ -76,9 +77,13 @@ private fun PcCard(model: RemoteViewModel) {
     Section("PC remote (Wi-Fi, encrypted)") {
         model.paired.forEach { pc ->
             val inUse = pc.pcId == model.current?.pcId
+            val seen = model.found[pc.pcId]
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text(pc.address, fontWeight = if (inUse) FontWeight.SemiBold else FontWeight.Normal)
+                    Text(
+                        seen?.let { "${it.name} · ${pc.address}" } ?: pc.address,
+                        fontWeight = if (inUse) FontWeight.SemiBold else FontWeight.Normal,
+                    )
                     Text(
                         when {
                             !pc.usable -> "Pair again: this phone can't read its key"
@@ -94,14 +99,36 @@ private fun PcCard(model: RemoteViewModel) {
             }
         }
         if (model.paired.isEmpty() || model.pairingFormOpen || model.waitingForApproval) {
+            LaunchedEffect(Unit) { model.keepDiscovering() } // PCs on this Wi-Fi, to fill the address
+            val pairedIds = model.paired.map { it.pcId }.toSet()
             PairPcForm(
                 onPair = model::pair,
                 waiting = model.waitingForApproval,
+                found = model.found.values.filter { it.pcId !in pairedIds },
                 onCancel = if (model.paired.isNotEmpty()) model::closePairingForm else null,
             )
         } else {
             FilledTonalButton(onClick = model::openPairingForm) { Text("Pair another PC") }
         }
+    }
+}
+
+@Composable
+private fun ClipboardCard(model: RemoteViewModel) {
+    Section("Clipboard sync") {
+        SwitchRow(
+            label = "Send my clipboard when I open Auto Typer",
+            checked = model.autoSyncClipboard,
+            supporting = "Each new copy goes to your PC's clipboard once. Clips that apps mark private are never " +
+                "sent this way. Android shows a notice when an app reads the clipboard.",
+            onChange = model::changeAutoSyncClipboard,
+        )
+        Text(
+            "Also: Sync clipboard on the Remote tab, Share → Auto Typer from any app, or the " +
+                "Send clipboard to PC tile in Quick Settings.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

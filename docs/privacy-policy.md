@@ -23,6 +23,12 @@ or to any third party.
 - **PC remote:** your text and options go over your local Wi-Fi network to the Auto Typer desktop app on your PC.
   Every message is encrypted (AES-256-GCM, with fresh keys each session) and only a PC you paired with, and
   approved on that PC, can read it. Connections are limited to private network addresses.
+- **Clipboard:** the app reads your clipboard only when you tap Sync clipboard, use the Quick Settings tile, share
+  text to Auto Typer, or, if you switch it on, when you open the app after copying something new. What it reads goes
+  only to your paired PC, encrypted as above, and is not stored on the phone. Clips that other apps mark private are
+  never sent automatically.
+- **Finding your PC:** the app listens for your PC's announcement on the local network (mDNS). The PC announces only
+  the name you give it and a random id, never your computer's name.
 
 ## Permissions
 

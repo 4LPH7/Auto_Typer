@@ -3,4 +3,7 @@
     <style name="Theme.AutoTyper" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/ground</item>
     </style>
+
+    <!-- The clipboard tile's brief activity: nothing visible but its toast or confirm dialog. -->
+    <style name="Theme.AutoTyper.Translucent" parent="android:Theme.Translucent.NoTitleBar" />
 </resources>

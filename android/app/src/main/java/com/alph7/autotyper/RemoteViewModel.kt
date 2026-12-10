@@ -15,9 +15,13 @@ import com.alph7.autotyper.data.AppStore
 import com.alph7.autotyper.data.Keys
 import com.alph7.autotyper.data.PairedPc
 import com.alph7.autotyper.data.appDataStore
+import com.alph7.autotyper.net.AutoSyncGate
+import com.alph7.autotyper.net.ClipMode
 import com.alph7.autotyper.net.EnrollResult
+import com.alph7.autotyper.net.FoundPc
 import com.alph7.autotyper.net.LinkState
 import com.alph7.autotyper.net.PcLink
+import com.alph7.autotyper.net.readClip
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -57,11 +61,32 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         private set
     var waitingForApproval by mutableStateOf(false)
         private set
+    /** PCs answering on the LAN right now (while the remote or the pairing form is open). */
+    var found by mutableStateOf<Map<String, FoundPc>>(emptyMap())
+        private set
+    var autoSyncClipboard by mutableStateOf(false)
+        private set
+    /** A clip the copying app marked private, waiting for the user to confirm sending it. */
+    var sensitiveClip by mutableStateOf<Pair<String, String>?>(null)
+        private set
+    var notice by mutableStateOf<String?>(null) // a one-off confirmation for the snackbar
+        private set
+
+    private val discovery = app.discovery
+    private val autoSync = AutoSyncGate()
+    private var movedTo: FoundPc? = null // an address mDNS found, tried until a welcome confirms it
 
     init {
         viewModelScope.launch {
             reload()
+            autoSyncClipboard = store.snapshot()[Keys.AUTO_SYNC_CLIPBOARD] ?: false
             askToRepairLegacyPairing()
+        }
+        viewModelScope.launch {
+            discovery.found.collect {
+                found = it
+                followMovedPc()
+            }
         }
         viewModelScope.launch {
             link.status.collect { latest ->
@@ -73,7 +98,12 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
-        viewModelScope.launch { link.state.collect { connection = it } }
+        viewModelScope.launch {
+            link.state.collect {
+                connection = it
+                if (it == LinkState.CONNECTED) keepMovedAddress() else followMovedPc()
+            }
+        }
         connectivity.registerNetworkCallback(
             NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(),
             wifiCallback,
@@ -83,11 +113,82 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     /** Stay connected while the caller runs (the remote is on screen); cancel to let go. */
     suspend fun keepConnected() {
         link.acquire()
+        discovery.acquire()
         try {
             awaitCancellation()
         } finally {
+            discovery.release()
             link.release()
         }
+    }
+
+    /** Look for PCs on the LAN while the caller runs (the pairing form is open). */
+    suspend fun keepDiscovering() {
+        discovery.acquire()
+        try {
+            awaitCancellation()
+        } finally {
+            discovery.release()
+        }
+    }
+
+    /** The PC moved (a new DHCP address): try where mDNS sees it, while the old one fails. */
+    private fun followMovedPc() {
+        val pc = current ?: return
+        val hit = found[pc.pcId] ?: return
+        if (connection == LinkState.CONNECTED || connection == LinkState.CONNECTING) return
+        if (hit.host == pc.host && hit.port == pc.port) return
+        movedTo = hit
+        link.use(pc.withAddress(hit.host, hit.port))
+    }
+
+    /** Save a new address only once the PC there proved it holds our key (a verified welcome). */
+    private fun keepMovedAddress() {
+        val pc = current ?: return
+        val moved = movedTo?.takeIf { it.pcId == pc.pcId } ?: return
+        movedTo = null
+        current = pc.withAddress(moved.host, moved.port)
+        viewModelScope.launch { pcs.updateAddress(pc.pcId, moved.host, moved.port) }
+    }
+
+    /** Send the phone's clipboard (needs this app in focus). Asks first for a private clip. */
+    fun sendClipboard(mode: String) {
+        val clip = readClip(app)
+        when {
+            clip == null -> problem = "Your clipboard is empty."
+            clip.sensitive -> sensitiveClip = clip.text to mode
+            else -> sendText(clip.text, mode)
+        }
+    }
+
+    fun confirmSensitiveClip(send: Boolean) {
+        val (text, mode) = sensitiveClip ?: return
+        sensitiveClip = null
+        if (send) sendText(text, mode)
+    }
+
+    /** Text shared from another app, or a clip: to the PC in use. */
+    fun sendText(text: String, mode: String) {
+        viewModelScope.launch {
+            val result = app.sendClip(text, mode)
+            if (result.ok) notice = result.message else problem = result.message
+        }
+    }
+
+    fun changeAutoSyncClipboard(on: Boolean) {
+        autoSyncClipboard = on
+        viewModelScope.launch { store.put(Keys.AUTO_SYNC_CLIPBOARD, on) }
+    }
+
+    /** The window got focus. [returnedFromBackground]: the app was stopped since the last time. */
+    fun onWindowFocused(returnedFromBackground: Boolean) {
+        if (!autoSyncClipboard || current == null) return
+        val clip = readClip(app)
+        if (autoSync.shouldSend(returnedFromBackground, clip)) sendText(clip!!.text, ClipMode.CLIPBOARD)
+    }
+
+    fun clearNotice() {
+        notice = null
     }
 
     /** Pair with a PC: it asks its user, then this phone saves the key before using it. */

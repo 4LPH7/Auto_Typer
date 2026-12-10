@@ -16,6 +16,8 @@ hmac = "0.12"
 sha2 = "0.10"
 p256 = { version = "0.13", features = ["ecdh"] }
 base64 = "0.22"
+# Lets phones find the PC on the LAN (_autotyper._tcp); no async runtime.
+mdns-sd = "0.22"
 
 [dev-dependencies]
 tungstenite = "0.29"

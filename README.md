@@ -87,6 +87,8 @@ The phone and PC must be on the same Wi-Fi. Pair once: the phone reconnects by i
 
 Phones paired before this version must pair again.
 
+**Clipboard sync:** copy something on the phone, then tap **Sync clipboard** (it lands on the PC's clipboard) or **Load clipboard** (into Auto Typer's text box). The same works from the **Clipboard to PC** Quick Settings tile, and from **Share → Auto Typer** in any app, which also offers to type it at once. Switch on **Send my clipboard when I open Auto Typer** under Connection to do it automatically. The PC announces itself on the Wi-Fi under the **PC name** in its Phone dialog, so the app finds it and follows it to a new address.
+
 ## Rust core
 
 The tokenizer, typing engine, settings and phone-remote server are written in Rust (`rust/core`) and exposed to Python as `auto_typer._core` (`rust/py`, built with [maturin](https://www.maturin.rs)). The Python code is a thin layer over it.
