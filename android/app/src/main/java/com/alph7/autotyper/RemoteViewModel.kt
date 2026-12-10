@@ -175,7 +175,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun setAutoSyncClipboard(on: Boolean) {
+    fun changeAutoSyncClipboard(on: Boolean) {
         autoSyncClipboard = on
         viewModelScope.launch { store.put(Keys.AUTO_SYNC_CLIPBOARD, on) }
     }

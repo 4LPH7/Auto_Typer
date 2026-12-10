@@ -121,7 +121,7 @@ private fun ClipboardCard(model: RemoteViewModel) {
             checked = model.autoSyncClipboard,
             supporting = "Each new copy goes to your PC's clipboard once. Clips that apps mark private are never " +
                 "sent this way. Android shows a notice when an app reads the clipboard.",
-            onChange = model::setAutoSyncClipboard,
+            onChange = model::changeAutoSyncClipboard,
         )
         Text(
             "Also: Sync clipboard on the Remote tab, Share → Auto Typer from any app, or the " +
