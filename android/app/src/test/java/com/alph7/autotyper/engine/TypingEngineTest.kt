@@ -8,9 +8,9 @@ import kotlin.random.Random
 
 private data class Call(val text: String, val keys: List<String>, val interval: Double)
 
-private class Recorder : KeyWriter {
+private open class Recorder : KeyWriter {
     val calls = ArrayList<Call>()
-    override fun write(text: String, keys: List<String>, intervalSeconds: Double) {
+    override fun write(text: String, keys: List<String>, intervalSeconds: Double, cancelled: () -> Boolean) {
         calls.add(Call(text, keys, intervalSeconds))
     }
 
@@ -38,7 +38,7 @@ private fun runEngine(
     text: String,
     settings: TypingSettings = quick(),
     writer: Recorder = Recorder(),
-    countdown: Int = 0,
+    countdownMs: Int = 0,
     waits: MutableList<Double> = ArrayList(),
     random: Random = Random(1),
     hooks: (TypingEngine, Outcome) -> TypingListener = { _, _ -> object : TypingListener {} },
@@ -68,7 +68,7 @@ private fun runEngine(
         waiter = { seconds, _ -> waits.add(seconds); onWait(engine) },
         random = random,
     )
-    engine.run(text, settings, countdown)
+    engine.run(text, settings, countdownMs)
     return writer to result
 }
 
@@ -178,7 +178,7 @@ class TypingEngineTest {
     @Test
     fun countsDownBeforeEachRepeat() {
         val waits = ArrayList<Double>()
-        val (_, result) = runEngine("x", quick(loopCount = 2), countdown = 2, waits = waits)
+        val (_, result) = runEngine("x", quick(loopCount = 2), countdownMs = 2_000, waits = waits)
         assertEquals(listOf(2, 1, 2, 1), result.countdowns)
         assertEquals(listOf(1.0, 1.0, 1.0, 1.0), waits)
     }
@@ -187,7 +187,7 @@ class TypingEngineTest {
     fun stopDuringTheCountdownTypesNothing() {
         val (writer, result) = runEngine(
             "hello",
-            countdown = 3,
+            countdownMs = 3_000,
             hooks = { engine, _ -> object : TypingListener { override fun onCountdown(remaining: Int) = engine.stop() } },
         )
         assertEquals("", writer.typed)
@@ -244,6 +244,42 @@ class TypingEngineTest {
             onWait = { engine -> if (engine.isPaused) engine.stop() },
         )
         assertEquals("ab ", writer.typed)
+    }
+
+    @Test
+    fun aFractionalDelayWaitsItsFractionFirst() {
+        val waits = ArrayList<Double>()
+        val (_, result) = runEngine("x", countdownMs = 1_500, waits = waits)
+        assertEquals(listOf(2, 1), result.countdowns)
+        assertEquals(listOf(0.5, 1.0), waits)
+    }
+
+    @Test
+    fun noDelayTypesAtOnce() {
+        val waits = ArrayList<Double>()
+        val (writer, result) = runEngine("x", countdownMs = 0, waits = waits)
+        assertEquals(emptyList<Int>(), result.countdowns)
+        assertEquals("x", writer.typed)
+    }
+
+    @Test
+    fun theWriterIsToldToStopMidChunk() {
+        // A kill must not wait for the rest of an 8-key chunk (up to ~160 s at the slowest speed).
+        lateinit var engine: TypingEngine
+        val seen = ArrayList<Boolean>()
+        val writer = object : Recorder() {
+            override fun write(text: String, keys: List<String>, intervalSeconds: Double, cancelled: () -> Boolean) {
+                super.write(text, keys, intervalSeconds, cancelled)
+                seen.add(cancelled())
+                engine.kill()
+                seen.add(cancelled())
+            }
+        }
+        engine = TypingEngine(writer, waiter = { _, _ -> })
+        engine.run("abcdefgh ijk", quick(), 0)
+        assertEquals(listOf(false, true), seen)
+        assertEquals(1, writer.calls.size) // nothing after the kill
+        assertTrue(engine.isKilled && engine.isStopped)
     }
 
     @Test

@@ -24,6 +24,7 @@ class TypeService : Service() {
             ACTION_PAUSE -> controller.pause()
             ACTION_RESUME -> controller.resume()
             ACTION_STOP -> controller.stop()
+            ACTION_KILL -> controller.kill()
         }
         ServiceCompat.startForeground(
             this,
@@ -47,6 +48,7 @@ class TypeService : Service() {
             .setOngoing(true)
             .addAction(if (paused) action("Resume", ACTION_RESUME, 1) else action("Pause", ACTION_PAUSE, 2))
             .addAction(action("Stop", ACTION_STOP, 3))
+            .addAction(action("Kill", ACTION_KILL, 4))
             .build()
     }
 
@@ -63,5 +65,6 @@ class TypeService : Service() {
         private const val ACTION_PAUSE = "com.alph7.autotyper.PAUSE"
         private const val ACTION_RESUME = "com.alph7.autotyper.RESUME"
         private const val ACTION_STOP = "com.alph7.autotyper.STOP"
+        private const val ACTION_KILL = "com.alph7.autotyper.KILL"
     }
 }

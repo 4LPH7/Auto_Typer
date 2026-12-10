@@ -1,30 +1,34 @@
 package com.alph7.autotyper
 
 import android.app.Application
-import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.alph7.autotyper.data.AppStore
+import com.alph7.autotyper.data.Keys
+import com.alph7.autotyper.data.appDataStore
+import com.alph7.autotyper.engine.TypingEngine
 import com.alph7.autotyper.hid.HidState
 import com.alph7.autotyper.hid.HostDevice
+import kotlinx.coroutines.launch
 import org.json.JSONException
 import org.json.JSONObject
 
-/** The Bluetooth keyboard screen's state: the text, options, snippets, paired devices and the run. */
+/** Bluetooth keyboard state: the text, options, start delay, paired devices, the switch and the run. */
 class BluetoothViewModel(application: Application) : AndroidViewModel(application) {
     private val controller = (application as AutoTyperApp).controller
-    private val prefs = application.getSharedPreferences("bluetooth", Context.MODE_PRIVATE)
-    private val store = SnippetStore(prefs)
+    private val store = AppStore(application.appDataStore)
 
-    var text by mutableStateOf(prefs.getString(KEY_TEXT, "").orEmpty())
+    var text by mutableStateOf("")
         private set
-    var settings by mutableStateOf(loadSettings())
+    var settings by mutableStateOf(TypingSettings())
         private set
-    var countdownSeconds by mutableIntStateOf(prefs.getInt(KEY_COUNTDOWN, DEFAULT_COUNTDOWN_S))
+    var startDelayMs by mutableIntStateOf(TypingEngine.DEFAULT_COUNTDOWN_MS)
         private set
-    var snippets by mutableStateOf(store.load())
+    var startDelayEnabled by mutableStateOf(true)
         private set
     var hosts by mutableStateOf<List<HostDevice>>(emptyList())
         private set
@@ -38,12 +42,21 @@ class BluetoothViewModel(application: Application) : AndroidViewModel(applicatio
     val total get() = controller.total
     val countdown get() = controller.countdown
     val message get() = controller.message
+    val armed get() = controller.armed
     val running get() = controller.phase in ACTIVE_PHASES
 
     init {
         controller.hid.onStateChanged = {
             keyboard = it
             refreshHosts()
+        }
+        viewModelScope.launch {
+            val saved = store.snapshot()
+            if (text.isEmpty()) text = saved[Keys.TEXT].orEmpty()
+            settings = parseSettings(saved[Keys.BT_SETTINGS])
+            startDelayMs = saved[Keys.START_DELAY_MS] ?: TypingEngine.DEFAULT_COUNTDOWN_MS
+            startDelayEnabled = saved[Keys.START_DELAY_ENABLED] ?: true
+            controller.armed = saved[Keys.BT_ARMED] ?: true
         }
         onPermissionChanged()
     }
@@ -65,34 +78,34 @@ class BluetoothViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun updateText(value: String) {
         text = value.take(MAX_TEXT_LENGTH)
-        prefs.edit().putString(KEY_TEXT, text).apply()
+        viewModelScope.launch { store.put(Keys.TEXT, text) }
     }
 
     fun updateSettings(value: TypingSettings) {
         settings = value
-        prefs.edit().putString(KEY_SETTINGS, value.toJson().toString()).apply()
+        viewModelScope.launch { store.put(Keys.BT_SETTINGS, value.toJson().toString()) }
     }
 
-    fun updateCountdown(seconds: Int) {
-        countdownSeconds = seconds.coerceIn(0, MAX_COUNTDOWN_S)
-        prefs.edit().putInt(KEY_COUNTDOWN, countdownSeconds).apply()
+    fun updateStartDelay(ms: Int, enabled: Boolean) {
+        startDelayMs = ms.coerceIn(0, TypingEngine.MAX_COUNTDOWN_MS)
+        startDelayEnabled = enabled
+        viewModelScope.launch {
+            store.put(Keys.START_DELAY_MS, startDelayMs)
+            store.put(Keys.START_DELAY_ENABLED, enabled)
+        }
     }
 
-    fun saveSnippet() {
-        if (text.isBlank()) return
-        snippets = (listOf(SnippetCodec.create(text)) + snippets).take(SnippetCodec.MAX_SNIPPETS)
-        store.save(snippets)
-    }
-
-    fun useSnippet(snippet: Snippet) = updateText(snippet.text)
-
-    fun deleteSnippet(snippet: Snippet) {
-        snippets = snippets.filterNot { it.id == snippet.id }
-        store.save(snippets)
+    /** The phone's own Enabled / Standby switch for Bluetooth typing. */
+    fun setArmed(on: Boolean) {
+        controller.armed = on
+        if (!on) controller.stop()
+        viewModelScope.launch { store.put(Keys.BT_ARMED, on) }
     }
 
     fun start() {
-        if (text.isNotBlank()) controller.start(text, settings, countdownSeconds)
+        if (text.isNotBlank()) {
+            controller.start(text, settings, if (startDelayEnabled) startDelayMs else 0)
+        }
     }
 
     fun pause() = controller.pause()
@@ -101,29 +114,30 @@ class BluetoothViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun stop() = controller.stop()
 
+    /** Kill switch: stop at once, release every key, and go to Standby. */
+    fun kill() {
+        controller.kill()
+        viewModelScope.launch { store.put(Keys.BT_ARMED, false) }
+    }
+
     override fun onCleared() {
         controller.hid.onStateChanged = null
         if (!controller.active) controller.hid.stop() // a running session keeps the keyboard registered
     }
 
-    private fun loadSettings(): TypingSettings = try {
-        TypingSettings.fromJson(JSONObject(prefs.getString(KEY_SETTINGS, null) ?: "{}"))
+    private fun parseSettings(json: String?): TypingSettings = try {
+        TypingSettings.fromJson(JSONObject(json ?: "{}"))
     } catch (error: JSONException) {
         TypingSettings()
     }
 
     companion object {
         const val MAX_TEXT_LENGTH = 60_000
-        const val MAX_COUNTDOWN_S = 30
-        private const val DEFAULT_COUNTDOWN_S = 3
-        private const val KEY_TEXT = "text"
-        private const val KEY_SETTINGS = "settings"
-        private const val KEY_COUNTDOWN = "countdown"
         private val ACTIVE_PHASES = setOf(RunPhase.COUNTDOWN, RunPhase.TYPING, RunPhase.PAUSED)
     }
 }
 
-/** A short sentence for the status card. */
+/** A short sentence for the connection card. */
 fun HidState.describe(): String = when {
     !supported -> error ?: "This phone can't act as a Bluetooth keyboard."
     host != null -> "Connected to $host"

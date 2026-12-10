@@ -5,12 +5,14 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.alph7.autotyper.data.AppStore
+import com.alph7.autotyper.data.Keys
+import com.alph7.autotyper.data.appDataStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
@@ -19,13 +21,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.UUID
 
-/** Holds the pairing, polls the PC while the remote screen is visible, and sends commands. */
+/** Holds the pairing, polls the PC while the remote is visible, and sends commands. */
 class RemoteViewModel(application: Application) : AndroidViewModel(application) {
-    private val prefs = application.getSharedPreferences("pairing", Context.MODE_PRIVATE)
+    private val store = AppStore(application.appDataStore)
     private var client: PcClient? = null
     private var settingsLoaded = false // take the PC's settings once per pairing
     private var pendingStartId: String? = null // reused if a start has to be retried
-    private val wakeUp = Channel<Unit>(Channel.CONFLATED) // a Wi-Fi change polls at once
+    private val wakeUp = Channel<Unit>(Channel.CONFLATED) // a Wi-Fi change or a command polls at once
     private val connectivity = application.getSystemService(ConnectivityManager::class.java)
     private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -43,14 +45,17 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         private set
     var settings by mutableStateOf(TypingSettings())
         private set
-    var changingPc by mutableStateOf(false) // true while the connect screen is open again
+    var changingPc by mutableStateOf(false) // true while the pairing form is open again
         private set
 
     init {
-        val host = prefs.getString("host", null)
-        val code = prefs.getString("code", null)
-        if (host != null && code != null) {
-            usePairing(Pairing(host, prefs.getInt("port", Pairing.DEFAULT_PORT), code))
+        viewModelScope.launch {
+            val saved = store.snapshot()
+            val host = saved[Keys.PC_HOST]
+            val code = saved[Keys.PC_CODE]
+            if (host != null && code != null && pairing == null) {
+                usePairing(Pairing(host, saved[Keys.PC_PORT] ?: Pairing.DEFAULT_PORT, code))
+            }
         }
         connectivity.registerNetworkCallback(
             NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(),
@@ -59,13 +64,22 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun pair(newPairing: Pairing) {
-        prefs.edit()
-            .putString("host", newPairing.host)
-            .putInt("port", newPairing.port)
-            .putString("code", newPairing.code)
-            .apply()
+        viewModelScope.launch {
+            store.put(Keys.PC_HOST, newPairing.host)
+            store.put(Keys.PC_PORT, newPairing.port)
+            store.put(Keys.PC_CODE, newPairing.code)
+        }
         changingPc = false
         usePairing(newPairing)
+    }
+
+    /** Forget this PC. */
+    fun unpair() {
+        viewModelScope.launch { store.remove(Keys.PC_HOST, Keys.PC_PORT, Keys.PC_CODE) }
+        pairing = null
+        client = null
+        status = null
+        problem = null
     }
 
     fun startChangingPc() {
@@ -86,6 +100,10 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         pendingStartId = null
     }
 
+    fun clearProblem() {
+        problem = null
+    }
+
     /** Polls until cancelled: fast while typing, slower when idle or unreachable. */
     suspend fun poll() {
         while (true) {
@@ -93,7 +111,6 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             val wait = try {
                 val latest = withContext(Dispatchers.IO) { current.status() }
                 status = latest
-                problem = null
                 if (!settingsLoaded) {
                     settings = latest.settings
                     settingsLoaded = true
@@ -103,6 +120,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 problem = e.message
                 2_000L
             } catch (e: IOException) {
+                status = null
                 problem = UNREACHABLE
                 2_000L
             }
@@ -120,6 +138,12 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun resume() = send { it.resume() }
 
     fun stop() = send { it.stop() }
+
+    /** Kill switch on the PC: stop at once and go to Standby there. */
+    fun kill() = send { it.kill() }
+
+    /** The PC's master switch (Enabled / Standby). */
+    fun arm(on: Boolean) = send { it.arm(on) }
 
     override fun onCleared() {
         connectivity.unregisterNetworkCallback(wifiCallback)
@@ -139,7 +163,6 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 withContext(Dispatchers.IO) { action(current) }
                 onAnswered()
-                problem = null
                 status = withContext(Dispatchers.IO) { current.status() }
             } catch (e: PcException) {
                 onAnswered()
@@ -148,6 +171,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 // It may not have arrived; a retried start reuses its id, so it types once.
                 problem = UNREACHABLE
             }
+            wakeUp.trySend(Unit)
         }
     }
 

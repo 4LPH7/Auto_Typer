@@ -97,25 +97,33 @@ class HidKeyboard(context: Context) : KeyWriter {
         host?.let { proxy?.disconnect(it) }
     }
 
-    override fun write(text: String, keys: List<String>, intervalSeconds: Double) {
-        var index = 0
-        while (index < text.length) {
-            val codePoint = text.codePointAt(index)
-            index += Character.charCount(codePoint)
-            if (codePoint == '\r'.code) continue // Windows line endings: the "\n" presses Enter
-            val key = HidKeymap.forChar(codePoint)
-            if (key == null) {
-                skipped++
-            } else {
-                tap(key)
-                pause(intervalSeconds)
+    override fun write(text: String, keys: List<String>, intervalSeconds: Double, cancelled: () -> Boolean) {
+        try {
+            var index = 0
+            while (index < text.length) {
+                if (cancelled()) return
+                val codePoint = text.codePointAt(index)
+                index += Character.charCount(codePoint)
+                if (codePoint == '\r'.code) continue // Windows line endings: the "\n" presses Enter
+                val key = HidKeymap.forChar(codePoint)
+                if (key == null) {
+                    skipped++
+                } else {
+                    tap(key)
+                    pause(intervalSeconds, cancelled)
+                }
             }
-        }
-        for (name in keys) {
-            HidKeymap.forKey(name)?.let {
-                tap(it)
-                pause(intervalSeconds)
+            for (name in keys) {
+                if (cancelled()) return
+                HidKeymap.forKey(name)?.let {
+                    tap(it)
+                    pause(intervalSeconds, cancelled)
+                }
             }
+        } finally {
+            // A kill can land between a key's press and release: always leave the host with no key
+            // (and no modifier) held. Ignore a failure here: the connection may be what failed.
+            if (cancelled()) runCatching { send(HidKeymap.RELEASE) }
         }
     }
 
@@ -133,8 +141,18 @@ class HidKeyboard(context: Context) : KeyWriter {
         }
     }
 
-    private fun pause(seconds: Double) {
-        if (seconds > 0) TimeUnit.NANOSECONDS.sleep((seconds * 1e9).toLong())
+    /** Sleeps in short slices so a cancel is noticed within [PAUSE_SLICE_NANOS]. */
+    private fun pause(seconds: Double, cancelled: () -> Boolean) {
+        val end = System.nanoTime() + (seconds * 1e9).toLong()
+        while (!cancelled()) {
+            val left = end - System.nanoTime()
+            if (left <= 0) return
+            TimeUnit.NANOSECONDS.sleep(minOf(left, PAUSE_SLICE_NANOS))
+        }
+    }
+
+    private companion object {
+        val PAUSE_SLICE_NANOS = TimeUnit.MILLISECONDS.toNanos(10)
     }
 
     private fun publish(next: HidState) {

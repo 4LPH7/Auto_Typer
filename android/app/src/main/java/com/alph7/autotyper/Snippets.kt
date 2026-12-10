@@ -1,6 +1,5 @@
 package com.alph7.autotyper
 
-import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -9,7 +8,7 @@ import java.util.UUID
 /** A saved text the person can load into the text box. */
 data class Snippet(val id: String, val title: String, val text: String)
 
-/** Snippets as JSON, so they stay on this device in plain SharedPreferences. */
+/** Snippets as JSON, stored on this device in the app's DataStore (data/AppStore.kt). */
 object SnippetCodec {
     const val MAX_SNIPPETS = 100
     private const val TITLE_LENGTH = 40
@@ -46,17 +45,5 @@ object SnippetCodec {
         } catch (error: JSONException) {
             emptyList()
         }
-    }
-}
-
-class SnippetStore(private val prefs: SharedPreferences) {
-    fun load(): List<Snippet> = SnippetCodec.fromJson(prefs.getString(KEY, null))
-
-    fun save(snippets: List<Snippet>) {
-        prefs.edit().putString(KEY, SnippetCodec.toJson(snippets.take(SnippetCodec.MAX_SNIPPETS))).apply()
-    }
-
-    private companion object {
-        const val KEY = "snippets"
     }
 }

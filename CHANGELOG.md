@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Added
+- **Android: Material 3 redesign.** Remote / Snippets / Connection tabs, Dynamic Color on Android
+  12+, a live progress card, settings in a bottom sheet, and a Kill switch (also in the
+  notification) that stops Bluetooth typing within a keystroke and releases every key.
+- **Android: standalone snippets.** Templates with marker chips and a letter-case preview, plus
+  clips staged from the clipboard, all stored on the phone (DataStore, excluded from backups).
+- **Android: start delay and Enabled switch** for both the PC and the Bluetooth keyboard.
 - **Clipboard Mode.** Switch on "Load copied text" (settings or tray) and every copy lands in the
   text box, with a short notice. Auto Typer's own pastes, private clips from password managers,
   repeats and text over 256 KB are skipped; a copy made while typing waits for the session to end.

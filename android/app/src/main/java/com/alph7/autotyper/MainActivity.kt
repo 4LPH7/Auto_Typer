@@ -1,6 +1,5 @@
 package com.alph7.autotyper
 
-import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -9,25 +8,34 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.alph7.autotyper.data.AppStore
+import com.alph7.autotyper.data.Keys
+import com.alph7.autotyper.data.appDataStore
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -43,60 +51,71 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private const val MODE_BLUETOOTH = "bluetooth"
-private const val MODE_PC = "pc"
+private enum class Tab(val label: String, val icon: ImageVector) {
+    REMOTE("Remote", Icons.AutoMirrored.Filled.Send),
+    SNIPPETS("Snippets", Icons.AutoMirrored.Filled.List),
+    CONNECTION("Connection", Icons.Filled.Settings),
+}
 
-/** Two ways to type: as a Bluetooth keyboard, or through the desktop app over Wi-Fi. */
-@OptIn(ExperimentalMaterial3Api::class)
+/** One screen with three tabs: type now (to a PC or a Bluetooth device), snippets, and connections. */
 @Composable
 private fun AppRoot(shared: String?) {
-    val preferences = LocalContext.current.getSharedPreferences("app", Context.MODE_PRIVATE)
-    var mode by remember { mutableStateOf(preferences.getString("mode", MODE_BLUETOOTH) ?: MODE_BLUETOOTH) }
+    val context = LocalContext.current
+    val store = remember { AppStore(context.appDataStore) }
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
+    var tab by rememberSaveable { mutableStateOf(Tab.REMOTE) }
+    var target by rememberSaveable { mutableStateOf(TARGET_BLUETOOTH) }
     val bluetooth: BluetoothViewModel = viewModel()
     val pc: RemoteViewModel = viewModel()
+    val library: LibraryViewModel = viewModel()
+
+    LaunchedEffect(Unit) { store.snapshot()[Keys.TARGET]?.let { target = it } }
     LaunchedEffect(shared) {
         shared?.let {
             bluetooth.updateText(it)
             pc.updateText(it)
         }
     }
+    // Errors and notices as snackbars, once per new message.
+    LaunchedEffect(pc.problem) { pc.problem?.let { snackbar.showSnackbar(it) } }
+    LaunchedEffect(bluetooth.message) { bluetooth.message?.let { snackbar.showSnackbar(it) } }
+    BackHandler(enabled = tab != Tab.REMOTE) { tab = Tab.REMOTE }
+
+    fun chooseTarget(value: String) {
+        target = value
+        scope.launch { store.put(Keys.TARGET, value) }
+    }
 
     Scaffold(
-        topBar = {
-            SingleChoiceSegmentedButtonRow(
-                modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 20.dp, vertical = 8.dp),
-            ) {
-                listOf(MODE_BLUETOOTH to "Bluetooth keyboard", MODE_PC to "PC remote").forEachIndexed { index, (value, label) ->
-                    SegmentedButton(
-                        selected = mode == value,
-                        onClick = {
-                            mode = value
-                            preferences.edit().putString("mode", value).apply()
-                        },
-                        shape = SegmentedButtonDefaults.itemShape(index = index, count = 2),
-                    ) { Text(label) }
+        snackbarHost = { SnackbarHost(snackbar) },
+        bottomBar = {
+            NavigationBar {
+                Tab.entries.forEach { item ->
+                    NavigationBarItem(
+                        selected = tab == item,
+                        onClick = { tab = item },
+                        icon = { Icon(item.icon, contentDescription = null) },
+                        label = { Text(item.label) },
+                    )
                 }
             }
         },
     ) { padding ->
         Box(Modifier.padding(padding).consumeWindowInsets(padding)) {
-            if (mode == MODE_BLUETOOTH) BluetoothScreen(bluetooth) else PcRemote(pc)
+            when (tab) {
+                Tab.REMOTE -> RemoteTab(target, ::chooseTarget, bluetooth, pc) { tab = Tab.CONNECTION }
+                Tab.SNIPPETS -> SnippetsTab(
+                    library,
+                    onUse = { text ->
+                        if (target == TARGET_PC) pc.updateText(text) else bluetooth.updateText(text)
+                        tab = Tab.REMOTE
+                    },
+                    onMessage = { message -> scope.launch { snackbar.showSnackbar(message) } },
+                )
+                Tab.CONNECTION -> ConnectionTab(pc, bluetooth)
+            }
         }
-    }
-}
-
-@Composable
-private fun PcRemote(model: RemoteViewModel) {
-    val choosingPc = model.pairing == null || model.changingPc
-    // Back from "Change PC" returns to the remote instead of closing the app.
-    BackHandler(enabled = model.changingPc && model.pairing != null) { model.cancelChangingPc() }
-    if (choosingPc) {
-        ConnectScreen(
-            onPaired = model::pair,
-            onBack = if (model.pairing != null) model::cancelChangingPc else null,
-        )
-    } else {
-        RemoteScreen(model)
     }
 }
 
