@@ -40,6 +40,15 @@ if _IS_WINDOWS:
     _user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
     _user32.GetClipboardData.argtypes = [ctypes.c_uint]
     _user32.GetClipboardOwner.restype = ctypes.c_void_p
+    _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    ctypes.windll.crypt32.CryptProtectData.argtypes = [
+        ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+    ]
+    ctypes.windll.crypt32.CryptUnprotectData.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+    ]
 
 # Registered formats that mark a clip as private: clipboard managers and
 # monitors (including our own watcher) skip it, and Windows keeps it out of the
@@ -196,6 +205,44 @@ def read_text() -> str:
             _kernel32.GlobalUnlock(handle)
     finally:
         _user32.CloseClipboard()
+
+
+# ----------------------------------------------------------------- secrets
+
+
+class _Blob(ctypes.Structure):
+    _fields_ = [("cbData", ctypes.c_ulong), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+_CRYPTPROTECT_UI_FORBIDDEN = 0x1
+
+
+def _dpapi(data: bytes, protect: bool) -> bytes:
+    crypt32 = ctypes.windll.crypt32
+    buffer = ctypes.create_string_buffer(data, len(data))
+    blob_in = _Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+    blob_out = _Blob()
+    call = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    description = "Auto Typer" if protect else None
+    if not call(
+        ctypes.byref(blob_in), description, None, None, None,
+        _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(blob_out),
+    ):
+        raise OSError("Windows couldn't protect or unprotect the data")
+    try:
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        _kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
+
+
+def protect(data: bytes) -> bytes:
+    """Encrypt *data* for the current Windows user (DPAPI). Elsewhere it's returned as is."""
+    return _dpapi(data, True) if _IS_WINDOWS else data
+
+
+def unprotect(data: bytes) -> bytes:
+    """Reverse :func:`protect`. Raises OSError if this user can't decrypt it."""
+    return _dpapi(data, False) if _IS_WINDOWS else data
 
 
 # ----------------------------------------------------------- foreground window

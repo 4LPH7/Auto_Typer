@@ -30,6 +30,9 @@ dev = [
     "pyinstaller>=6.0",
     "ruff>=0.8",
     "mypy>=1.13",
+    # Tests only: an independent client for the encrypted phone-remote protocol.
+    "websockets>=14",
+    "cryptography>=44",
 ]
 
 [project.urls]
