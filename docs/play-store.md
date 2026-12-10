@@ -26,7 +26,9 @@ there before submitting.
 - **Permissions:** Bluetooth connect/advertise (pair and type), notifications (session controls), camera only for
   the QR scan in PC remote (requested by the scanner library when used).
 - **Content rating and target audience:** utility app, no user-generated content, not for children.
-- **Cleartext traffic:** only used by the optional PC remote on the local network.
+- **Cleartext traffic:** only the optional PC remote uses `ws://` on the local network, and every message inside it
+  is AES-256-GCM encrypted (docs/remote-protocol.md). Data safety form: data is encrypted in transit; device keys stay
+  on the phone (Android Keystore) and are excluded from backups.
 
 ## Before each release
 1. `gradlew test` passes (CI runs it on every pull request).

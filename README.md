@@ -79,11 +79,13 @@ Same text language as the desktop app: `{Enter}`, `{Tab}`, `{F1}`–`{F12}`, `{W
 Send text from your phone and let the PC type it. On **Remote**, pick **PC**; pair it under **Connection**.
 
 1. Install `AutoTyper.apk` from the [latest release](https://github.com/4LPH7/Auto_Typer/releases/latest) on your phone (allow installs from your browser or file manager when Android asks).
-2. On the PC, click **Phone** and switch it **On**. Allow Auto Typer if Windows Firewall asks.
-3. In the app, tap **Scan QR code**, or type the address and code shown on the PC.
+2. On the PC, click **Phone**, switch it **On** and click **Pair a new phone**. Allow Auto Typer if Windows Firewall asks.
+3. In the app, tap **Scan QR code**, or type the PC's address and the 20-character code. Then click **Yes** on the PC to allow the phone.
 4. Write or paste text, set the options and tap **Start typing**. The PC types into its active window; pause, resume, stop or **Kill** from the phone, or press `Esc` on the PC. The phone can switch the PC to Standby and back, but after a kill only the PC can switch typing on again.
 
-The phone and PC must be on the same Wi-Fi. The remote is off every time Auto Typer starts, and switching it off and on makes a new code. The protocol is in [docs/remote-protocol.md](docs/remote-protocol.md).
+The phone and PC must be on the same Wi-Fi. Pair once: the phone reconnects by itself, and the remote stays on across restarts while its switch is on. Everything the phone sends is encrypted (AES-256-GCM with fresh keys each session), and only phones you approved can connect; unpair one from the same dialog. The protocol is in [docs/remote-protocol.md](docs/remote-protocol.md).
+
+Phones paired before this version must pair again.
 
 ## Rust core
 
@@ -92,10 +94,10 @@ The tokenizer, typing engine, settings and phone-remote server are written in Ru
 ```bash
 .venv\Scripts\pip install maturin
 .venv\Scripts\maturin develop -m rust/py/Cargo.toml   # build and install into the venv
-cargo test --manifest-path rust/Cargo.toml              # Rust unit and HTTP tests
+cargo test --manifest-path rust/Cargo.toml              # Rust unit and WebSocket tests
 ```
 
-`pip install -e .` also builds the native module through maturin. The phone-remote wire protocol is unchanged.
+`pip install -e .` also builds the native module through maturin.
 
 ## Standalone Executable
 
@@ -128,7 +130,8 @@ auto_typer/
 ├── keys.py        # tokenizer: characters, {Keys}, {Ctrl+Combos}, {Sleep n}; caps modes
 ├── config.py      # Settings dataclass + JSON persistence
 ├── hotkeys.py     # pynput global hotkey listener
-├── remote.py      # phone remote: LAN HTTP server (docs/remote-protocol.md)
+├── remote.py      # phone remote: encrypted WebSocket server shim (docs/remote-protocol.md)
+├── devices.py     # paired phones (DPAPI-protected keys)
 ├── background.py  # tray icon, single instance, app icon
 └── system.py      # Windows bits: clipboard, foreground window, start-with-Windows
 android/          # Android remote app (Kotlin + Jetpack Compose)

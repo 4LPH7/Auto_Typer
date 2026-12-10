@@ -284,7 +284,7 @@ class PcLink(
             "rearm_at_pc" -> "The kill switch was used. Switch Auto Typer back on at the PC."
             "running" -> "Your PC is already typing."
             "too_long" -> "That text is too long for your PC."
-            "busy", "timeout" -> "Your PC is busy. Try again."
+            "busy" -> "Your PC is busy. Try again."
             "invalid" -> "Your PC couldn't use that."
             else -> message.ifEmpty { "Your PC refused that." }
         }

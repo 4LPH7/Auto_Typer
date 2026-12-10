@@ -12,15 +12,17 @@ or to any third party.
 
 ## What stays on your phone
 
-- The text you type into the app, your snippets, your typing options and the saved PC pairing (address and code)
-  are stored on your phone, in the app's private storage. Uninstalling the app removes them.
+- The text you type into the app, your snippets, your typing options and your paired PCs (address and a device
+  key) are stored on your phone, in the app's private storage. Device keys are encrypted with a key held in the
+  Android Keystore, which never leaves the phone. This storage is excluded from Android backups. Uninstalling the
+  app removes all of it.
 
 ## What the app sends, and where
 
 - **Bluetooth keyboard:** the keys you ask it to type go to the Bluetooth device you chose, and nowhere else.
-- **PC remote:** your text and options go over your local Wi-Fi network to the Auto Typer desktop app on your PC,
-  using the address and code you paired with. The connection is plain HTTP on your home network and is limited to
-  private network addresses.
+- **PC remote:** your text and options go over your local Wi-Fi network to the Auto Typer desktop app on your PC.
+  Every message is encrypted (AES-256-GCM, with fresh keys each session) and only a PC you paired with, and
+  approved on that PC, can read it. Connections are limited to private network addresses.
 
 ## Permissions
 
