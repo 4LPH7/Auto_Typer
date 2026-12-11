@@ -119,7 +119,12 @@ impl Settings {
             loop_count: self.loop_count.clamp(0, 10_000),
             human_jitter_pct: self.human_jitter_pct.clamp(0, 100),
             start_delay_ms: self.start_delay_ms.clamp(0, 30_000),
-            lock_app: self.lock_app.trim().chars().take(MAX_LOCK_APP_CHARS).collect(),
+            lock_app: self
+                .lock_app
+                .trim()
+                .chars()
+                .take(MAX_LOCK_APP_CHARS)
+                .collect(),
             ..self.clone()
         }
     }
