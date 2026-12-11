@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "auto-typer"
-version = "3.0.0"
+version = "3.1.0"
 description = "A modern and customizable auto-typing application with hotkeys, loops, and human-like typing modes."
 readme = "README.md"
 license = "MIT"
