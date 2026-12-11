@@ -77,6 +77,8 @@ dependencies {
     implementation(libs.zxing.android.embedded)
     implementation(libs.okhttp) // the encrypted WebSocket to the PC, and GitHub update downloads
     "playImplementation"(libs.play.app.update.ktx)
+    // app-update pulls in an old Fragment; registerForActivityResult needs 1.3.0+ (lint InvalidFragmentVersionForActivityResult).
+    "playImplementation"(libs.androidx.fragment)
 
     testImplementation(libs.junit)
     testImplementation(libs.json) // the real org.json; Android's copy is stubbed in unit tests

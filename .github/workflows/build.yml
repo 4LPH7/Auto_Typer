@@ -56,7 +56,8 @@ jobs:
       - name: Test and build (pull request or main)
         if: "!startsWith(github.ref, 'refs/tags/')"
         run: |
-          ./gradlew test assembleGithubDebug
+          # lintVital*Release runs the same fatal lint checks the tag build runs.
+          ./gradlew test assembleGithubDebug lintVitalGithubRelease lintVitalPlayRelease
           cp app/build/outputs/apk/github/debug/app-github-debug.apk "$RUNNER_TEMP/AutoTyper.apk"
 
       - name: Test and build a signed release (tag)
