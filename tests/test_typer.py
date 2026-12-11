@@ -517,6 +517,70 @@ class TestStopAndKill:
         assert countdowns == []
 
 
+class TestAppLock:
+    """Typing locked to one app: keys wait while it isn't in front, then carry on."""
+
+    def _engine(self, front: list[str], writer=None, desktop=None, **callbacks):
+        writer = writer or FakeWriter()
+        engine = make_engine(
+            writer, desktop, foreground_app_name=lambda: front[0], **callbacks
+        )
+        done = threading.Event()
+        engine._on_complete = lambda e, i: done.set()
+        return engine, writer, done
+
+    def test_waits_for_the_app_then_types_by_itself(self):
+        front = ["browser.exe"]
+        waits: list[bool] = []
+        engine, writer, done = self._engine(front, on_lock_wait=waits.append)
+        assert engine.start("hello", quick(lock_app="  Notepad.EXE "))
+        assert wait_for(lambda: waits == [True])
+        assert writer.calls == []  # nothing typed into the browser
+        front[0] = "notepad.exe"
+        assert done.wait(5)
+        assert typed_text(writer) == "hello"
+        assert waits == [True, False]
+
+    def test_stopping_while_it_waits_types_nothing(self):
+        front = ["browser.exe"]
+        waits: list[bool] = []
+        engine, writer, done = self._engine(front, on_lock_wait=waits.append)
+        engine.start("hello", quick(lock_app="notepad.exe"))
+        assert wait_for(lambda: waits == [True])
+        engine.stop()
+        assert done.wait(5)
+        assert writer.calls == []
+        assert waits[-1] is False
+
+    def test_no_lock_types_wherever_the_focus_is(self):
+        engine, writer, done = self._engine(["browser.exe"])
+        engine.start("hi", quick(lock_app=""))
+        assert done.wait(5)
+        assert typed_text(writer) == "hi"
+
+    def test_the_lock_replaces_the_focus_guard(self):
+        desktop = FakeDesktop()
+        moved: list[int] = []
+
+        def writer(chunk, keys, interval):
+            desktop.window = "other window"  # focus moves, but the locked app stays in front
+            moved.append(1)
+
+        engine, _, done = self._engine(
+            ["notepad.exe"], writer, desktop,
+            on_focus_lost=lambda: desktop.__setattr__("focus_lost", 1),
+        )
+        engine.start("a b c", quick(lock_app="notepad.exe", focus_guard=True))
+        assert done.wait(5)
+        assert desktop.focus_lost == 0
+
+    def test_the_real_writer_checks_before_every_keystroke(self):
+        controller = FakeController()
+        allowed = iter([True, True, False])
+        PynputWriter(controller=controller, gate=lambda: next(allowed))("abcdef", ["enter"], 0)
+        assert controller.taps() == 2
+
+
 @pytest.mark.skipif(
     __import__("sys").platform != "win32", reason="checks the real Windows writer's key table"
 )

@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.2.0 — 2026-12-11
+
+### Added
+
+- **App lock.** **Lock typing to one app** (a list of open apps, or type an exe name) sends keys only while that
+  app is in front. If you switch away, typing waits and carries on by itself when you switch back, so you can work in
+  other windows meanwhile. It replaces the focus guard while on. New setting `lock_app`.
+
 ## 3.1.0 — 2026-12-11
 
 ### Added
