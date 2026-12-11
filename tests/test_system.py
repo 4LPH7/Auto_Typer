@@ -80,6 +80,22 @@ def test_foreground_window_is_a_handle():
 
 
 @windows_only
+def test_app_names_are_lowercase_exe_names():
+    name = system.foreground_app()
+    assert name is None or (name == name.lower() and name.endswith(".exe"))
+    apps = system.open_apps()
+    assert apps == sorted(set(apps))
+    assert all(app == app.lower() for app in apps)
+    assert "python.exe" not in apps or sys.executable.lower().endswith("python.exe")
+
+
+def test_app_helpers_degrade_off_windows(monkeypatch):
+    monkeypatch.setattr(system, "_IS_WINDOWS", False)
+    assert system.foreground_app() is None
+    assert system.open_apps() == []
+
+
+@windows_only
 def test_autostart_toggles_a_run_entry():
     import winreg
 

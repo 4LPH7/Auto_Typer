@@ -10,6 +10,8 @@ use crate::keys::CapsMode;
 
 const SETTINGS_DIR_NAME: &str = "AutoTyper";
 const SETTINGS_FILE_NAME: &str = "settings.json";
+/// A Windows file name is at most 260 characters.
+const MAX_LOCK_APP_CHARS: usize = 260;
 
 /// `%APPDATA%/AutoTyper/settings.json`, falling back to the home directory.
 pub fn settings_path() -> PathBuf {
@@ -43,6 +45,10 @@ pub struct Settings {
     pub run_in_background: bool,
     pub paste_mode: bool,
     pub focus_guard: bool,
+    /// Lock typing to one app, by process name (`notepad.exe`): keys are sent only
+    /// while it has focus, and typing waits when it hasn't. Empty: off. The desktop
+    /// checks the focus (auto_typer/typer.py); the core only stores the name.
+    pub lock_app: String,
     /// Master switch: off (Standby) disarms every trigger.
     pub armed: bool,
     /// Set by the kill switch; only the desktop may re-arm while it is set.
@@ -76,6 +82,7 @@ impl Default for Settings {
             run_in_background: true,
             paste_mode: false,
             focus_guard: true,
+            lock_app: String::new(),
             armed: true,
             kill_lock: false,
             clipboard_mode: false,
@@ -112,6 +119,7 @@ impl Settings {
             loop_count: self.loop_count.clamp(0, 10_000),
             human_jitter_pct: self.human_jitter_pct.clamp(0, 100),
             start_delay_ms: self.start_delay_ms.clamp(0, 30_000),
+            lock_app: self.lock_app.trim().chars().take(MAX_LOCK_APP_CHARS).collect(),
             ..self.clone()
         }
     }
@@ -278,6 +286,19 @@ mod tests {
         .validated();
         assert_eq!((s.speed_ms, s.delay_ms, s.loop_count), (0, 10_000, 0));
         assert_eq!((s.human_jitter_pct, s.start_delay_ms), (100, 30_000));
+    }
+
+    #[test]
+    fn lock_app_defaults_off_and_is_trimmed_and_capped() {
+        assert_eq!(Settings::default().lock_app, "");
+        let s = Settings {
+            lock_app: format!("  {}  ", "a".repeat(400)),
+            ..Settings::default()
+        }
+        .validated();
+        assert_eq!(s.lock_app.len(), MAX_LOCK_APP_CHARS);
+        let s = Settings::from_json(r#"{"lock_app": " notepad.exe "}"#);
+        assert_eq!(s.lock_app, "notepad.exe");
     }
 
     #[test]

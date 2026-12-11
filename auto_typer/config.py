@@ -40,6 +40,7 @@ class Settings:
     run_in_background: bool = True  # closing the window hides it to the tray
     paste_mode: bool = False  # put the text on the clipboard and press Ctrl+V instead of typing
     focus_guard: bool = True  # pause if the active window changes while typing
+    lock_app: str = ""  # process name (notepad.exe) typing is locked to; "" = off
     # Master switch and kill lock. Written only by the app's arm/kill paths, never
     # from the settings form or the phone's settings (see AutoTyperApp._arm/_kill).
     armed: bool = True
