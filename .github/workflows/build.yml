@@ -56,8 +56,8 @@ jobs:
       - name: Test and build (pull request or main)
         if: "!startsWith(github.ref, 'refs/tags/')"
         run: |
-          ./gradlew test assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/AutoTyper.apk"
+          ./gradlew test assembleGithubDebug
+          cp app/build/outputs/apk/github/debug/app-github-debug.apk "$RUNNER_TEMP/AutoTyper.apk"
 
       - name: Test and build a signed release (tag)
         if: startsWith(github.ref, 'refs/tags/')
@@ -69,9 +69,10 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           echo "$KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
-          ./gradlew test assembleRelease bundleRelease
-          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/AutoTyper.apk"
-          cp app/build/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/AutoTyper.aab"
+          # GitHub build (self-updating APK) and Play build (store-managed bundle).
+          ./gradlew test assembleGithubRelease bundlePlayRelease
+          cp app/build/outputs/apk/github/release/app-github-release.apk "$RUNNER_TEMP/AutoTyper.apk"
+          cp app/build/outputs/bundle/playRelease/app-play-release.aab "$RUNNER_TEMP/AutoTyper.aab"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -94,10 +95,15 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # The in-app updaters refuse a download whose hash is not listed here.
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum AutoTyper.exe AutoTyper.apk > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/AutoTyper.exe
             dist/AutoTyper.apk
             dist/AutoTyper.aab
+            dist/SHA256SUMS.txt
           generate_release_notes: true

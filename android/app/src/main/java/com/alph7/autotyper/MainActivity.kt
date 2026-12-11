@@ -9,6 +9,7 @@ import androidx.activity.viewModels
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
@@ -24,6 +25,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -36,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -45,10 +48,12 @@ import com.alph7.autotyper.data.AppStore
 import com.alph7.autotyper.data.Keys
 import com.alph7.autotyper.data.appDataStore
 import com.alph7.autotyper.net.ClipMode
+import com.alph7.autotyper.update.StoreUpdater
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val pc: RemoteViewModel by viewModels()
+    private val updater = StoreUpdater(this) // per build: GitHub APK or Play in-app update
     private var wentToBackground = true // opening the app counts as coming back to it
 
     override fun onStop() {
@@ -73,7 +78,7 @@ class MainActivity : ComponentActivity() {
         } else {
             null
         }
-        setContent { AutoTyperTheme { AppRoot(shared) } }
+        setContent { AutoTyperTheme { AppRoot(shared, updater) } }
     }
 }
 
@@ -85,7 +90,7 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 
 /** One screen with three tabs: type now (to a PC or a Bluetooth device), snippets, and connections. */
 @Composable
-private fun AppRoot(shared: String?) {
+private fun AppRoot(shared: String?, updater: StoreUpdater) {
     val context = LocalContext.current
     val store = remember { AppStore(context.appDataStore) }
     val scope = rememberCoroutineScope()
@@ -98,7 +103,11 @@ private fun AppRoot(shared: String?) {
 
     var shareChoice by rememberSaveable { mutableStateOf(shared) } // asked once: send it to the PC?
 
+    var update by remember { mutableStateOf<String?>(null) } // newer version's label
+    var updating by remember { mutableStateOf(false) }
+
     LaunchedEffect(Unit) { store.snapshot()[Keys.TARGET]?.let { target = it } }
+    LaunchedEffect(updater) { update = updater.check() }
     LaunchedEffect(shared) {
         shared?.let {
             bluetooth.updateText(it)
@@ -148,19 +157,52 @@ private fun AppRoot(shared: String?) {
             }
         },
     ) { padding ->
-        Box(Modifier.padding(padding).consumeWindowInsets(padding)) {
-            when (tab) {
-                Tab.REMOTE -> RemoteTab(target, ::chooseTarget, bluetooth, pc) { tab = Tab.CONNECTION }
-                Tab.SNIPPETS -> SnippetsTab(
-                    library,
-                    onUse = { text ->
-                        if (target == TARGET_PC) pc.updateText(text) else bluetooth.updateText(text)
-                        tab = Tab.REMOTE
+        Column(Modifier.padding(padding).consumeWindowInsets(padding)) {
+            update?.let { label ->
+                UpdateBanner(
+                    label,
+                    busy = updating,
+                    onUpdate = {
+                        updating = true
+                        scope.launch {
+                            val problem = updater.install()
+                            updating = false
+                            problem?.let { snackbar.showSnackbar(it) }
+                        }
                     },
-                    onMessage = { message -> scope.launch { snackbar.showSnackbar(message) } },
+                    onLater = { update = null },
                 )
-                Tab.CONNECTION -> ConnectionTab(pc, bluetooth)
             }
+            Box(Modifier.weight(1f)) {
+                when (tab) {
+                    Tab.REMOTE -> RemoteTab(target, ::chooseTarget, bluetooth, pc) { tab = Tab.CONNECTION }
+                    Tab.SNIPPETS -> SnippetsTab(
+                        library,
+                        onUse = { text ->
+                            if (target == TARGET_PC) pc.updateText(text) else bluetooth.updateText(text)
+                            tab = Tab.REMOTE
+                        },
+                        onMessage = { message -> scope.launch { snackbar.showSnackbar(message) } },
+                    )
+                    Tab.CONNECTION -> ConnectionTab(pc, bluetooth)
+                }
+            }
+        }
+    }
+}
+
+/** A newer version exists: install it now (download + system prompt) or hide until next launch. */
+@Composable
+private fun UpdateBanner(label: String, busy: Boolean, onUpdate: () -> Unit, onLater: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth()) {
+        Row(Modifier.padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (busy) "Downloading update $label…" else "Update available: $label",
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            TextButton(onClick = onLater, enabled = !busy) { Text("Later") }
+            TextButton(onClick = onUpdate, enabled = !busy) { Text("Update") }
         }
     }
 }

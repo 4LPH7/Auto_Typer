@@ -47,6 +47,7 @@ class Settings:
     clipboard_mode: bool = False  # load newly copied text into the text box
     remote_enabled: bool = False  # start the phone remote with Auto Typer
     pc_name: str = "Auto Typer PC"  # what phones see when they look for PCs (mDNS)
+    check_updates: bool = True  # look for a newer release at startup (GitHub)
 
     # Every field must also exist in rust/core/src/config.rs: the Rust side reads,
     # validates and saves settings, and drops fields it doesn't know.

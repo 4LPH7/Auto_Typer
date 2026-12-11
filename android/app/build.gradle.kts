@@ -32,6 +32,14 @@ android {
         }
     }
 
+    // Two builds from one codebase, differing only in how they update:
+    // "github" downloads and installs its own APK from GitHub releases; "play" uses Play in-app updates.
+    flavorDimensions += "store"
+    productFlavors {
+        create("github") { dimension = "store" }
+        create("play") { dimension = "store" }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -46,6 +54,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true // VERSION_NAME for the update check
     }
 }
 
@@ -66,7 +75,8 @@ dependencies {
     implementation(libs.androidx.compose.material.icons.core)
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.zxing.android.embedded)
-    implementation(libs.okhttp) // the encrypted WebSocket to the PC
+    implementation(libs.okhttp) // the encrypted WebSocket to the PC, and GitHub update downloads
+    "playImplementation"(libs.play.app.update.ktx)
 
     testImplementation(libs.junit)
     testImplementation(libs.json) // the real org.json; Android's copy is stubbed in unit tests
