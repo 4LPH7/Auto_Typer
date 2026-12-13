@@ -44,6 +44,7 @@ types into any device as a Bluetooth keyboard with no PC at all.
 - **Exact speed.** Types in small chunks with no hidden per-call pauses, so the speed you set is the speed you get. Stop answers within one keystroke, even at the slowest speed.
 - **Human mode.** Random per-chunk speed jitter (±%) for realistic typing.
 - **Focus guard.** If another window takes focus mid-typing, Auto Typer pauses instead of typing into it.
+- **App lock.** Pick one app under **Lock typing to one app** and keys go only to it. Switch to another window and typing waits ("Waiting for your app"); switch back and it carries on by itself, with no Resume click. The lock replaces the focus guard while it is on.
 - **Paste mode.** Puts the text on the clipboard and presses Ctrl+V, for long texts into targets that allow pasting. Pasted text stays out of Windows clipboard history (Win+V) and cloud clipboard.
 - **Kill switch.** The Kill button, the tray, the phone or `Ctrl+Alt+Backspace` (rebindable) stops typing mid-word, releases every held key and puts Auto Typer on Standby. Only the PC can switch it back on.
 - **Clipboard mode.** Text you copy anywhere lands in Auto Typer's text box, ready for your hotkey or the phone.
@@ -102,6 +103,8 @@ After a `{Sleep}`, Auto Typer follows whichever window is active, so text can op
 ```
 
 Switch off **Pause if the window changes** for targets that open their own windows while you type.
+
+The app lock matches the program's exe name (`notepad.exe`), so every window of that program counts. Windows Store apps share one host exe (`applicationframehost.exe`), so a lock on it matches all of them. Windows only sends keys to the window in front, so typing waits while you work elsewhere; it does not type into a background window.
 
 ## Phone remote
 

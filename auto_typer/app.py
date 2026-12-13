@@ -45,6 +45,7 @@ PAIRING_TTL_S = 600  # matches the Rust core's enrollment TTL
 PAIRING_APPROVE_TIMEOUT_S = 120  # the phone keeps waiting this long for an answer
 _GAP = 16  # space between sections
 _RESUME_COUNTDOWN_S = 3  # time to click back into the target after Resume
+_ANY_APP = "Any app"  # the app-lock menu's "off" choice
 # A kill hotkey must include one of these, so ordinary typing never trips it.
 _KILL_SAFE_KEYS = frozenset({"ctrl", "alt", "cmd", *(f"f{i}" for i in range(1, 25))})
 _TOAST_MS = 2500  # how long an in-window notice stays
@@ -112,6 +113,7 @@ class AutoTyperApp:
         self.tray: Any = None  # the pystray icon, once run() starts it
         self._told_about_tray = False
         self._focus_lost = False  # the focus guard paused the session
+        self._waiting_for_app = False  # the app lock is holding keys until its app is in front
         self._events: queue.Queue[tuple[Callable[..., object], tuple[Any, ...]]] = queue.Queue()
         self._phase = "ready"  # ready | countdown | typing | done | stopped
         self._done = 0
@@ -145,6 +147,7 @@ class AutoTyperApp:
             on_progress=self._emit(self._on_progress),
             on_complete=self._emit(self._on_complete),
             on_focus_lost=self._emit(self._on_focus_lost),
+            on_lock_wait=self._emit(self._on_lock_wait),
         )
         self.hotkeys = HotkeyManager(
             on_trigger=self._emit(self.start_typing),
@@ -372,6 +375,47 @@ class AutoTyperApp:
         self.clipboard_switch.configure(command=self._toggle_clipboard_mode)
         self.clipboard_switch.pack(side="left", padx=(16, 0))
 
+        lock_cell = ctk.CTkFrame(grid, fg_color="transparent")
+        lock_cell.grid(row=5, column=0, columnspan=4, sticky="ew", padx=6, pady=(0, 6))
+        ctk.CTkLabel(
+            lock_cell, text="Lock typing to one app", font=self.font_small, text_color=MUTED,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+        lock_row = ctk.CTkFrame(lock_cell, fg_color="transparent")
+        lock_row.pack(fill="x")
+        # Editable on purpose: type an app that isn't open yet, e.g. notepad.exe.
+        self.lock_menu = ctk.CTkComboBox(
+            lock_row, values=[_ANY_APP], command=lambda _v: self._update_estimate(),
+            height=36, corner_radius=18, border_width=0, font=self.font_body,
+            dropdown_font=self.font_body, fg_color=RAISED, button_color=RAISED,
+            button_hover_color=HOVER, text_color=TEXT, dropdown_fg_color=SURFACE,
+            dropdown_hover_color=HOVER, dropdown_text_color=TEXT,
+        )
+        self.lock_menu.pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(
+            lock_row, text="Refresh", command=self._refresh_apps, width=72, height=36,
+            corner_radius=18, fg_color=RAISED, hover_color=HOVER, text_color=TEXT,
+            font=self.font_small,
+        ).pack(side="left", padx=(8, 0))
+        ctk.CTkLabel(
+            lock_cell,
+            text="Keys go only to that app. If you switch away, typing waits and carries on "
+                 "by itself when it is in front again.",
+            font=self.font_small, text_color=FAINT, anchor="w", justify="left", wraplength=560,
+        ).pack(fill="x", pady=(4, 0))
+
+    def _refresh_apps(self) -> None:
+        """List the apps that have a window open now, keeping the current choice."""
+        current = self.lock_menu.get().strip()
+        apps = system.open_apps()
+        if current and current != _ANY_APP and current.lower() not in apps:
+            apps.insert(0, current.lower())
+        self.lock_menu.configure(values=[_ANY_APP, *apps])
+
+    def _set_lock_app(self, name: str) -> None:
+        self.lock_menu.set(name or _ANY_APP)
+        self._refresh_apps()
+
     def _switch(self, parent: Any, text: str) -> ctk.CTkSwitch:
         return ctk.CTkSwitch(
             parent, text=text, command=self._update_estimate, font=self.font_small,
@@ -503,6 +547,7 @@ class AutoTyperApp:
             self.clipboard_switch.select()
         else:
             self.clipboard_switch.deselect()
+        self._set_lock_app(self.settings.lock_app)  # also desktop-only, like clipboard mode
         for kind in self.hotkey_buttons:
             self._show_hotkey(kind)
         self._update_estimate()
@@ -560,6 +605,8 @@ class AutoTyperApp:
     def _update_status(self) -> None:
         running = self.engine.running
         phase = "paused" if running and self.engine.paused else self._phase
+        if running and phase == "typing" and self._waiting_for_app:
+            phase = "waiting"
         if not running and phase in ("ready", "done", "stopped") and not self._armed.is_set():
             phase = "standby"
         delay_s = self.settings.start_delay_ms / 1000 if self.settings.start_delay_enabled else 0
@@ -595,6 +642,12 @@ class AutoTyperApp:
                 WARNING,
             ),
             "typing": ("Typing", f"{progress}  ·  {elapsed}  ·  Esc stops", ACCENT),
+            "waiting": (
+                "Waiting for your app",
+                f"Typing carries on by itself when {self.settings.lock_app or 'the app'} "
+                f"is in front  ·  {progress}  ·  Esc stops",
+                WARNING,
+            ),
             "paused": (
                 "Paused",
                 "The active window changed  ·  Resume types into the window that's active now"
@@ -731,6 +784,8 @@ class AutoTyperApp:
         self.settings.focus_guard = bool(self.focus_switch.get())
         self.settings.start_delay_ms = ms_or(self.start_delay_entry, self.settings.start_delay_ms)
         self.settings.start_delay_enabled = bool(self.start_delay_switch.get())
+        choice = self.lock_menu.get().strip()
+        self.settings.lock_app = "" if choice in ("", _ANY_APP) else choice.lower()
         return self.settings.validated()
 
     def start_typing(self) -> str:
@@ -756,6 +811,7 @@ class AutoTyperApp:
             self._countdown_left = math.ceil(delay_ms / 1000)
             self._done, self._total = 0, keystrokes(tokenize(text))
             self._focus_lost = False
+            self._waiting_for_app = False
             self.progress_bar.set(0)
         elif result != "running":
             self._phase = "standby"
@@ -961,6 +1017,11 @@ class AutoTyperApp:
     def _on_progress(self, done: int, total: int) -> None:
         self._phase, self._done, self._total = "typing", done, total
         self.progress_bar.set(done / total if total else 0.0)
+
+    def _on_lock_wait(self, waiting: bool) -> None:
+        """The app lock started or stopped holding keys back."""
+        self._waiting_for_app = waiting
+        self._update_status()
 
     def _on_focus_lost(self) -> None:
         """The focus guard paused typing because another window took focus."""

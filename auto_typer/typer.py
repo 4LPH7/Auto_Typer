@@ -12,12 +12,13 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, Protocol
 
 from . import _core
 from .config import Settings, settings_to_json
 from .keys import KeyCombo, Pause, SpecialKey, Token, apply_caps_mode, is_word_gap, tokenize
-from .system import copy_text, foreground_window
+from .system import copy_text, foreground_app, foreground_window
 
 PASTE_KEY = "ctrl+v"
 # The target reads the clipboard when it gets to the Ctrl+V, not when it's
@@ -26,6 +27,8 @@ PASTE_SETTLE_S = 0.2
 # After a kill, how long the writer gets to stop on its own before the engine
 # releases its held modifiers from outside.
 KILL_RELEASE_WAIT_S = 0.25
+# While typing is locked to an app that isn't in front, how often to look again.
+LOCK_POLL_S = 0.05
 
 
 class Writer(Protocol):
@@ -47,10 +50,19 @@ class PynputWriter:
     keystroke instead of after the whole chunk. Modifiers this writer pressed are
     tracked and released on the way out; keys the user is holding are never
     touched.
+
+    *gate* is asked before every keystroke and may block (the app lock waits here
+    until the locked app is in front); it returns False to end the chunk.
     """
 
-    def __init__(self, cancel: threading.Event | None = None, controller: Any = None) -> None:
+    def __init__(
+        self,
+        cancel: threading.Event | None = None,
+        controller: Any = None,
+        gate: Callable[[], bool] | None = None,
+    ) -> None:
         self._cancel = cancel or threading.Event()
+        self._gate = gate
         self._controller: Any = controller
         self._held: list[object] = []  # modifiers this writer pressed, in press order
         self._held_lock = threading.Lock()
@@ -65,7 +77,7 @@ class PynputWriter:
         cancel = self._cancel
 
         for char in chunk:
-            if cancel.is_set():
+            if not self._may_type():
                 return
             if char == "\r":
                 continue  # Windows line endings: the "\n" presses Enter
@@ -73,7 +85,7 @@ class PynputWriter:
             if cancel.wait(interval):
                 return
         for name in keys:
-            if cancel.is_set():
+            if not self._may_type():
                 return
             *modifiers, last = name.split("+")
             key = named.get(last) or KeyCode.from_char(last)
@@ -87,6 +99,12 @@ class PynputWriter:
                 self.release_held()
             if cancel.wait(interval):
                 return
+
+    def _may_type(self) -> bool:
+        """False once cancelled; otherwise waits for the gate, if there is one."""
+        if self._cancel.is_set():
+            return False
+        return self._gate() if self._gate else True
 
     def release_held(self) -> None:
         """Release every modifier this writer still holds. Safe from any thread
@@ -122,24 +140,30 @@ class TypingEngine:
         *,
         clipboard: Callable[[str], None] = copy_text,
         foreground: Callable[[], object] = foreground_window,
+        foreground_app_name: Callable[[], str | None] = foreground_app,
         on_countdown: Callable[[int], None] | None = None,
         on_progress: Callable[[int, int], None] | None = None,
         on_complete: Callable[[float, int], None] | None = None,
         on_focus_lost: Callable[[], None] | None = None,
+        on_lock_wait: Callable[[bool], None] | None = None,
     ) -> None:
         """Callbacks receive: countdown seconds remaining, (chars done, total),
-        (elapsed seconds, completed iterations), and nothing when the focus
-        guard pauses the session."""
+        (elapsed seconds, completed iterations), nothing when the focus guard
+        pauses the session, and whether typing is waiting for the locked app."""
         # Set by stop and kill so the default writer breaks off mid-chunk; never
         # by pause, which would drop characters the engine already counted.
         self._cancel = threading.Event()
-        self._writer: Writer = writer or PynputWriter(self._cancel)
+        self._writer: Writer = writer or PynputWriter(self._cancel, gate=self._wait_for_app)
         self._clipboard = clipboard
         self._foreground = foreground
+        self._foreground_app_name = foreground_app_name
+        self._lock_app = ""  # the app typing is locked to this session; "" = off
+        self._waiting_for_app = False
         self._on_countdown = on_countdown
         self._on_progress = on_progress
         self._on_complete = on_complete
         self._on_focus_lost = on_focus_lost
+        self._on_lock_wait = on_lock_wait
         self._core = _core.TypingEngine(
             self._type_chunk,
             self._set_clipboard,
@@ -152,7 +176,28 @@ class TypingEngine:
 
     # Rust-side callbacks: they read the current attributes when they fire.
     def _type_chunk(self, chunk: str, keys: list[str], interval: float) -> None:
-        self._writer(chunk, keys, interval)
+        # A custom writer can't gate per keystroke, so it is gated per chunk.
+        if self._wait_for_app():
+            self._writer(chunk, keys, interval)
+
+    def _wait_for_app(self) -> bool:
+        """With an app lock, hold keystrokes until that app is in front, then let
+        them through by themselves. False if the session was stopped meanwhile."""
+        app = self._lock_app
+        while app and not self._cancel.is_set():
+            if self._foreground_app_name() == app:
+                self._set_waiting(False)
+                return True
+            self._set_waiting(True)
+            self._cancel.wait(LOCK_POLL_S)
+        self._set_waiting(False)
+        return not self._cancel.is_set()
+
+    def _set_waiting(self, waiting: bool) -> None:
+        if waiting != self._waiting_for_app:
+            self._waiting_for_app = waiting
+            if self._on_lock_wait:
+                self._on_lock_wait(waiting)
 
     def _set_clipboard(self, text: str) -> None:
         self._clipboard(text)
@@ -199,6 +244,11 @@ class TypingEngine:
         if self._core.running:
             return False
         self._cancel.clear()
+        self._lock_app = settings.lock_app.strip().lower()
+        if self._lock_app:
+            # The lock waits for the app and carries on by itself, so the focus
+            # guard (which pauses until you resume) would only get in its way.
+            settings = replace(settings, focus_guard=False)
         return self._core.start(text, settings_to_json(settings))
 
     def stop(self) -> None:

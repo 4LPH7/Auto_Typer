@@ -28,6 +28,16 @@ if _IS_WINDOWS:
     _user32.SetClipboardData.restype = ctypes.c_void_p
     _user32.GetForegroundWindow.restype = ctypes.c_void_p
     _user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    _user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    _user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+    _ENUM_WINDOWS_PROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    _user32.EnumWindows.argtypes = [_ENUM_WINDOWS_PROC, ctypes.c_void_p]
+    _kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    _kernel32.OpenProcess.restype = ctypes.c_void_p
+    _kernel32.QueryFullProcessImageNameW.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong),
+    ]
+    _kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     _kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
     _kernel32.GlobalAlloc.restype = ctypes.c_void_p
     _kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
@@ -262,9 +272,62 @@ def foreground_is_ours() -> bool:
     hwnd = _user32.GetForegroundWindow()
     if not hwnd:
         return False
+    return _window_pid(hwnd) == os.getpid()
+
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_PATH_BUFFER_CHARS = 4096  # room for any real exe path; a longer one just never matches
+
+
+def _window_pid(hwnd: int) -> int:
     pid = ctypes.c_ulong()
     _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    return pid.value == os.getpid()
+    return pid.value
+
+
+def _app_name(hwnd: int) -> str | None:
+    """Lower-case exe name (``notepad.exe``) of the process that owns *hwnd*."""
+    pid = _window_pid(hwnd)
+    if not pid:
+        return None
+    handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    if not handle:
+        return None  # a protected process: we can't tell, so it never matches
+    try:
+        size = ctypes.c_ulong(_PATH_BUFFER_CHARS)
+        path = ctypes.create_unicode_buffer(_PATH_BUFFER_CHARS)
+        if not _kernel32.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
+            return None
+        return Path(path.value).name.lower()
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def foreground_app() -> str | None:
+    """The app that has focus, as its exe name (``notepad.exe``), or None if unknown."""
+    if not _IS_WINDOWS:
+        return None
+    hwnd = _user32.GetForegroundWindow()
+    return _app_name(hwnd) if hwnd else None
+
+
+def open_apps() -> list[str]:
+    """Exe names of the apps that have a visible window, sorted, without Auto Typer."""
+    if not _IS_WINDOWS:
+        return []
+    own = os.getpid()
+    found: set[str] = set()
+
+    def visit(hwnd: int, _lparam: int) -> int:
+        if _user32.IsWindowVisible(hwnd) and _user32.GetWindowTextLengthW(hwnd) > 0:
+            if _window_pid(hwnd) != own:
+                name = _app_name(hwnd)
+                if name:
+                    found.add(name)
+        return 1  # keep going
+
+    _user32.EnumWindows(_ENUM_WINDOWS_PROC(visit), None)
+    return sorted(found)
 
 
 # ------------------------------------------------------------------ autostart
